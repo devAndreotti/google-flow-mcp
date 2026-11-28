@@ -1,9 +1,13 @@
-# Correções locais e problemas mapeados — 2026-10-01
+# Correções de outubro de 2026 (UI do Flow com agente, pt-BR)
+
+> Registro histórico das correções feitas neste fork em 01–02/10/2026, antes do registro de seletores da v0.3.0.
+> Os nomes de função citados são os daquela época; hoje os seletores vivem em `src/selectors.ts`.
+> O estado atual de cada pendência está no fim do arquivo e no [CHANGELOG](../CHANGELOG.md).
 
 Contexto: interface do Flow em português (pt-BR), Chrome 154 no Windows, Flow com "agente" (UI de 2026).
 Validado ao vivo chamando os métodos do `FlowAdapter` compilado contra o Flow logado. Suíte: 39/39 (dist recompilado em 02/10).
 
-## Corrigido (não commitado; o clone já tinha modificações locais anteriores)
+## Corrigido
 
 | # | Problema | Correção |
 |---|---|---|
@@ -42,21 +46,21 @@ Validado ao vivo chamando os métodos do `FlowAdapter` compilado contra o Flow l
 download automático com manifest e sha256, ~1 min. Suíte 39/39. O servidor MCP em execução só pega o dist novo
 depois de `/mcp`.
 
-## Pendente (não corrigido)
+## Pendências levantadas em outubro (situação em 28/11/2026)
 
 - **Escolha de conta forçada**: `importCookies` apaga todos os cookies do perfil antes de importar, então mesmo com
   `chooseGoogleAccount=false` o Google pede para escolher a conta de novo na janela do MCP.
 - **Corrida no AccountChooser** (`chooseGoogleAccount=true`): a navegação para o seletor é interrompida por um redirecionamento para `flow.google.com`.
 - **Popup da extensão**: sem ponte esperando, manda a sessão para a primeira porta (37421), que pode ser de outro processo.
-- **Um processo MCP + uma ponte por sessão do Claude**: processos antigos acumulam (vi 9) e disputam portas 37421–37430.
+- ~~**Um processo MCP + uma ponte por sessão do cliente**: processos antigos acumulam e disputam portas 37421–37430.~~ Resolvido na v0.3.0: o servidor encerra quando o cliente fecha o stdin e, ao iniciar, para as cópias órfãs.
 - **Token de conexão** morre a cada reinício do MCP ou falha de conclusão: o usuário precisa clicar de novo.
-- **Chrome zumbi**: mesmo com `Browser.close`, um Chrome headless fechado ficou vivo (PID 20348) segurando o
-  perfil `personal`; só `taskkill` ou reinício liberam. Mitigado pelo item 24; causa no Chrome 154/Windows.
+- **Chrome zumbi**: mesmo com `Browser.close`, um Chrome headless fechado pode ficar vivo segurando o perfil.
+  Mitigado na v0.3.0: antes de abrir o navegador, o MCP encerra o Chrome inalcançável que estiver preso àquele perfil.
 - **Recusa com rosto enviado**: vídeo com foto realista enviada como ingrediente é recusado por política ("risco à reputação"),
   mesmo sendo imagem gerada pelo próprio Flow. Sem referência passa. Testar Personagens ou ativo já existente no projeto.
 - **Upscale** (`readVideoDownloadOptions`/`upscaleLatest`) ainda usa menu de contexto do `<video>`; com os cartões novos
   precisa ir pelo menu de download do editor (1080p/4K "Aprimorada"). Não validado.
 - **Personagens (`@Nome`)** do Flow não são suportados pelo MCP: hoje só anexa arquivos. Seria o caminho
   melhor para consistência + voz (Omni).
-- **Duração** não exposta pela conta/MCP (Omni 4–10 s, Veo 4/6/8 s na UI).
+- **Duração**: a tela do agente não tem controle de duração (Omni 4–10 s, Veo 4/6/8 s). Na v0.3.0 o valor pedido vai como instrução no prompt.
 - O popup da extensão parou de abrir uma vez; reinstalar resolveu. Causa desconhecida.
