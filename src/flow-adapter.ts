@@ -3,9 +3,19 @@ import path from "node:path";
 import type { APIResponse, Download, Locator, Page } from "playwright";
 import { preferredPersistentApprovalIndex } from "./approval.js";
 import { BrowserManager } from "./browser-manager.js";
-import { cleanCapabilityLabel, normalizeCapabilityId, parseDurationSeconds, parseOutputCount, type CapabilityOption } from "./capabilities.js";
+import {
+  durationHintsForModel,
+  matchModelOption,
+  normalizeCapabilityId,
+  parseAspectRatio,
+  parseCredits,
+  parseModelOptionText,
+  parseOutputCount,
+  type CapabilityOption,
+} from "./capabilities.js";
 import { CookieBridge } from "./cookie-bridge.js";
-import { FlowError } from "./errors.js";
+import { setDiagnosticsDirectory, writeDiagnosticBundle } from "./diagnostics.js";
+import { FlowError, UiChangedError } from "./errors.js";
 import { mediaExtension, probeMedia } from "./media.js";
 import {
   flattenMediaKeys,
@@ -15,8 +25,22 @@ import {
   type MediaSnapshot,
 } from "./media-selection.js";
 import { canonicalFlowProjectUrl } from "./navigation.js";
+import { closeOverlays, dismissBlockingDialogs } from "./overlays.js";
 import { safeFileStem } from "./paths.js";
+import {
+  ICON,
+  IMAGE_MEDIA_CSS,
+  SELECTOR_KEYS,
+  VIDEO_MEDIA_CSS,
+  drainFallbackEvents,
+  find,
+  selectorSpec,
+  tryResolve,
+  type DoctorStage,
+  type SelectorKey,
+} from "./selectors.js";
 import { FlowStore } from "./store.js";
+import { isOn, need, needResolution, readOptions } from "./ui.js";
 import {
   chooseUpscaleOption,
   extractUpscaleOptions,
@@ -25,30 +49,32 @@ import {
 } from "./upscale.js";
 import {
   FLOW_URL,
+  type DoctorCheck,
+  type DoctorReport,
   type FlowJob,
   type GenerationRequest,
   type MediaType,
   type UiCapabilities,
   type UpscaleFactor,
 } from "./types.js";
+import { VERSION } from "./version.js";
+
+export { NEW_PROJECT_NAME } from "./selectors.js";
 
 const LOGIN_TEXT = /sign in|choose an account|use your google account|fazer login|escolha uma conta|use sua conta do google/i;
 const FAILURE_TEXT = /generation failed|couldn't generate|unable to generate|not enough (?:ai )?credits|blocked by policy|try again|no se (?:ha podido|pudo) generar|error al generar|puntos insuficientes|int[eé]ntalo de nuevo|falha na gera[cç][aã]o|n[aã]o foi poss[ií]vel gerar|cr[eé]ditos insuficientes|tente novamente|n[aã]o [eé] poss[ií]vel gerar|tente usar outro comando|tente de novo|algo deu errado|something went wrong|can(?:'|no)t generate/i;
-// Flow moved its icons from <i class="google-symbols"> to <mat-icon>; ligature names stayed the same.
-const ICON = "i, mat-icon, .google-symbols";
-// Agent settings used tablists/tabs; the 2026 UI uses radiogroups/radios for the same options.
-const OPTION_GROUP = '[role="tablist"], [role="radiogroup"]';
-const OPTION_ITEM = '[role="tab"], [role="radio"]';
-const MENU_ITEM = '[role="menuitem"], [role="menuitemradio"], [role="option"]';
-// "Confirm before generating" = Never: legacy AUTO_APPROVE radio, or the mat-radio with value 2.
-const AUTO_APPROVE_POLICY = '[role="radio"][value="AUTO_APPROVE"], [aria-labelledby*="confirm-policy"] mat-radio-button:has(input[type="radio"][value="2"])';
-export const NEW_PROJECT_NAME =/new project|create project|start.*project|nuevo proyecto|crear proyecto|novo projeto|criar projeto|iniciar.*projeto/i;
 
-interface AgentSettingsCapabilities {
-  models: { image: CapabilityOption[]; video: CapabilityOption[] };
-  ratios: { image: string[]; video: string[] };
-  outputs: { image: number[]; video: number[] };
-  durationSeconds: number[];
+/** What the generation-defaults view of one media type currently offers and has selected. */
+interface GenerationDefaults {
+  models: CapabilityOption[];
+  ratios: Array<{ value: string; selected: boolean }>;
+  outputs: Array<{ value: number; selected: boolean }>;
+}
+
+interface EffectiveSettings {
+  model?: CapabilityOption;
+  aspectRatio?: string;
+  outputs?: number;
 }
 
 interface PageAccessState {
@@ -70,10 +96,6 @@ function unique(values: string[]): string[] {
   return [...new Set(values.map((value) => value.trim()).filter(Boolean))];
 }
 
-function uniqueNumbers(values: number[]): number[] {
-  return [...new Set(values)];
-}
-
 async function firstVisible(locators: Locator[]): Promise<Locator | null> {
   for (const locator of locators) {
     const count = await locator.count().catch(() => 0);
@@ -85,34 +107,8 @@ async function firstVisible(locators: Locator[]): Promise<Locator | null> {
   return null;
 }
 
-// Closes Flow's open CDK overlays without side effects:
-// - never a real mouse click on the backdrop: CDK closes on pointerdown and the click lands on whatever is
-//   underneath (it opened /tools and could hit "Start generation");
-// - never Escape when nothing is open: Escape closes the agent panel that holds the prompt box.
-// Menus close on a synthetic backdrop click; the media picker dialog ignores it and closes on Escape.
-async function closeOverlays(page: Page): Promise<void> {
-  const showing = page.locator(".cdk-overlay-backdrop-showing");
-  for (let attempt = 0; attempt < 4; attempt += 1) {
-    const before = await showing.count().catch(() => 0);
-    if (!before) return;
-    await showing.last().dispatchEvent("click").catch(() => undefined);
-    for (let wait = 0; wait < 6 && (await showing.count().catch(() => 0)) >= before; wait += 1) {
-      await page.waitForTimeout(250);
-    }
-    if ((await showing.count().catch(() => 0)) >= before) {
-      await page.keyboard.press("Escape").catch(() => undefined);
-      await page.waitForTimeout(300);
-    }
-  }
-}
-
-// Save is the first icon-less button after the last settings option group, never a chat suggestion chip.
-function settingsSaveButton(page: Page): Locator {
-  return page.locator(OPTION_GROUP).last().locator("xpath=following::button[not(.//mat-icon) and not(.//i)][1]");
-}
-
 // The agent acknowledges a queued generation in chat before any media card appears.
-const STARTED_TEXT = /started generating|currently waiting in the queue|comecei a gerar|na fila/i;
+const STARTED_TEXT = /started generating|currently waiting in the queue|is (?:now )?generating|being generated|comecei a gerar|iniciei a gera|estou gerando|est[aá] sendo gerad|na fila/i;
 
 // The agent panel keeps the whole chat history: only text shown after this job's prompt counts.
 function textAfterPrompt(body: string, prompt?: string): string {
@@ -125,6 +121,12 @@ function textAfterPrompt(body: string, prompt?: string): string {
   const lastLine = last.slice(-60);
   const end = body.indexOf(lastLine, start);
   return body.slice(end >= 0 ? end + lastLine.length : start);
+}
+
+/** True when the agent's reply (text after the prompt) is a question waiting for the user. */
+export function agentAskedQuestion(reply: string): boolean {
+  const text = reply.replace(/Mostrar racioc[ií]nio|Show (?:thinking|reasoning)|arrow_forward_ios|thumb_up|thumb_down|content_copy|flag/gi, " ").trim();
+  return text.length > 20 && /\?/.test(text) && !STARTED_TEXT.test(text);
 }
 
 export function startedAfterPrompt(body: string, prompt?: string): boolean {
@@ -141,12 +143,6 @@ export function failureAfterPrompt(body: string, prompt?: string): string | null
   return tail.slice(from, to < 0 ? undefined : to).trim();
 }
 
-async function isPolicyOn(radio: Locator): Promise<boolean> {
-  if ((await radio.getAttribute("aria-checked").catch(() => null)) === "true") return true;
-  const input = radio.locator('input[type="radio"]');
-  return (await input.count().catch(() => 0)) > 0 && await input.first().isChecked().catch(() => false);
-}
-
 async function lastVisible(locator: Locator): Promise<Locator | null> {
   const count = await locator.count().catch(() => 0);
   for (let index = count - 1; index >= 0; index -= 1) {
@@ -154,19 +150,6 @@ async function lastVisible(locator: Locator): Promise<Locator | null> {
     if (await candidate.isVisible().catch(() => false)) return candidate;
   }
   return null;
-}
-
-async function visibleText(locator: Locator): Promise<string[]> {
-  const values: string[] = [];
-  const count = Math.min(await locator.count().catch(() => 0), 100);
-  for (let index = 0; index < count; index += 1) {
-    const candidate = locator.nth(index);
-    if (await candidate.isVisible().catch(() => false)) {
-      const text = (await candidate.innerText().catch(() => "")).trim();
-      if (text) values.push(text);
-    }
-  }
-  return unique(values);
 }
 
 async function visibleCount(locator: Locator): Promise<number> {
@@ -183,7 +166,9 @@ export class FlowAdapter {
     private readonly store: FlowStore,
     private readonly browsers: BrowserManager,
     private readonly cookieBridge: CookieBridge,
-  ) {}
+  ) {
+    setDiagnosticsDirectory(store.diagnosticsDir);
+  }
 
   async connectAccount(
     accountId?: string,
@@ -328,61 +313,40 @@ export class FlowAdapter {
           screenshot,
         };
       }
-      await this.openProject(page).catch(() => undefined);
-      const durationHints = uniqueNumbers(body.split(/\n+/)
-        .map(parseDurationSeconds)
-        .filter((value): value is number => value !== undefined));
-      let agentCapabilities: AgentSettingsCapabilities | undefined;
-      let controlText: string[] = [];
-      if (await this.openAgentSettings(page)) {
-        agentCapabilities = await this.readAgentSettings(page, durationHints);
-        controlText = [
-          ...agentCapabilities.models.image.map((option) => option.label),
-          ...agentCapabilities.models.video.map((option) => option.label),
-          ...agentCapabilities.ratios.image,
-          ...agentCapabilities.ratios.video,
-        ];
-        const back = await lastVisible(page.locator("button").filter({ has: page.locator(ICON, { hasText: /^arrow_back$/ }) }));
-        if (back) await back.click().catch(() => undefined);
-      } else {
-        const settings = await firstVisible([
-          page.getByRole("button", { name: /settings|options|generation settings/i }).last(),
-          page.getByRole("button", { name: /nano banana|veo|omni/i }).last(),
-        ]);
-        if (settings) {
-          await settings.click().catch(() => undefined);
-          await page.waitForTimeout(250);
-        }
-        controlText = await visibleText(page.locator('button, [role="button"], [role="option"], [role="menuitem"]'));
-        await closeOverlays(page);
-      }
+      drainFallbackEvents();
+      await this.openProject(page);
+      const creditBalance = await this.readCredits(page);
+      // A broken settings selector must surface as ui_changed (with a diagnostic bundle), never as empty lists.
+      await this.openAgentSettings(page);
+      const image = await this.readDefaults(page, "image");
+      const video = await this.readDefaults(page, "video");
+      await this.closeAgentSettings(page);
 
       const videos = this.mediaLocator(page, "video");
-      const upscaleOptions = (await videos.count()) > 0
+      const upscaleOptions = (await page.locator("video").count()) > 0
         ? await this.readVideoDownloadOptions(page, videos.last()).catch(() => [])
         : [];
-      await closeOverlays(page);
+      await closeOverlays(page).catch(() => undefined);
       const screenshot = this.store.diagnosticPath(`inspect-${account.id}`);
       await page.screenshot({ path: screenshot, fullPage: false, timeout: 20_000 }).catch(() => undefined);
+      const fallbacks = drainFallbackEvents().map((event) => `${event.key}: ${event.how}`);
       return {
         url: page.url(),
         signedIn: true,
         workspaceAvailable: true,
         pageKind: "workspace",
-        agentInstruction: "Use only the returned live options with flow_generate_video or flow_generate_image. Do not operate Flow through generic browser/computer-use tools.",
+        agentInstruction: "Use only the returned live options with flow_generate_video or flow_generate_image. Pass model IDs exactly as listed (e.g. veo-3-1-fast); the project default may be an Omni model, so name the model explicitly when the user wants Veo. Do not operate Flow through generic browser/computer-use tools.",
         language: await page.locator("html").getAttribute("lang").then((value) => value || "unknown").catch(() => "unknown"),
-        ...(agentCapabilities ? {
-          models: agentCapabilities.models,
-          aspectRatiosByMedia: agentCapabilities.ratios,
-          outputCountsByMedia: agentCapabilities.outputs,
-        } : {}),
-        visibleModels: unique(agentCapabilities
-          ? [...agentCapabilities.models.image, ...agentCapabilities.models.video].map((option) => option.label)
-          : controlText.filter((text) => /veo|omni|nano banana|imagen/i.test(text))),
-        visibleAspectRatios: unique(agentCapabilities
-          ? [...agentCapabilities.ratios.image, ...agentCapabilities.ratios.video]
-          : controlText.flatMap((text) => text.match(/\b(?:16:9|9:16|1:1|4:3|3:4)\b/g) ?? [])),
-        visibleDurations: agentCapabilities?.durationSeconds ?? durationHints,
+        models: { image: image.models, video: video.models },
+        aspectRatiosByMedia: { image: image.ratios.map((ratio) => ratio.value), video: video.ratios.map((ratio) => ratio.value) },
+        outputCountsByMedia: { image: image.outputs.map((output) => output.value), video: video.outputs.map((output) => output.value) },
+        visibleModels: unique([...image.models, ...video.models].map((option) => option.label)),
+        visibleAspectRatios: unique([...image.ratios, ...video.ratios].map((ratio) => ratio.value)),
+        visibleDurations: [],
+        durationControl: "prompt",
+        durationHintsByModel: Object.fromEntries(video.models.map((option) => [option.id, durationHintsForModel(option.id)])),
+        ...(creditBalance !== undefined ? { creditBalance } : {}),
+        ...(fallbacks.length ? { selectorFallbacks: fallbacks } : {}),
         availableUpscales: upscaleOptions
           .filter((option) => option.kind === "upscale" && option.available)
           .map((option) => option.id),
@@ -396,36 +360,97 @@ export class FlowAdapter {
     });
   }
 
+  /** Composes what is typed to the agent: hard constraints first, the user's prompt last (failure detection reads what follows it). */
+  static agentPrompt(request: GenerationRequest, effective: { modelLabel?: string; aspectRatio?: string }): string {
+    const noun = request.mediaType === "video" ? "video" : "image";
+    const count = request.outputs === 1 ? `exactly one ${noun}` : `exactly ${request.outputs} ${noun}s`;
+    const constraints: string[] = [];
+    if (effective.modelLabel) constraints.push(`model ${effective.modelLabel}`);
+    if (effective.aspectRatio) constraints.push(`aspect ratio ${effective.aspectRatio}`);
+    if (request.mediaType === "video" && request.durationSeconds) constraints.push(`duration ${request.durationSeconds} seconds`);
+    const reference = request.referenceFiles.length && request.mediaType === "video"
+      ? request.referenceMode === "first_frame"
+        ? " Use the attached image as the first frame (image-to-video)."
+        : request.referenceMode === "ingredient"
+          ? " Use the attached media as ingredients/references."
+          : ""
+      : "";
+    const settings = constraints.length ? ` Use ${constraints.join(", ")}.` : "";
+    return `Create ${count} in a single generation, with no variations or extra outputs.${settings}${reference} Do not ask questions; generate now: ${request.prompt}`;
+  }
+
   async generate(request: GenerationRequest): Promise<FlowJob> {
+    if (request.outputs > 1 && !request.allowMultipleOutputs) {
+      throw new FlowError(
+        "validation_error",
+        `outputs=${request.outputs} would spend credits ${request.outputs} times. Pass allowMultipleOutputs=true only when the user explicitly asked for more than one output.`,
+      );
+    }
     const account = await this.store.requireConnectedAccount(request.accountId);
     const job = await this.store.createJob({ ...request, accountId: account.id });
     return this.browsers.runExclusive(account.id, async () => {
       let page: Page | undefined;
       try {
+        drainFallbackEvents();
         page = await this.readyPage(account.id, true);
         await this.store.updateJob(job, "configuring", { flowProjectUrl: page.url() });
         await this.openProject(page, request.flowProject);
+        const creditsBefore = await this.readCredits(page);
         await this.ensureAgentAutoApprove(page);
-        await this.store.updateJob(job, "configuring", { creditConfirmationMode: "auto_approve" });
-        await this.configureGeneration(page, request);
+        await this.store.updateJob(job, "configuring", {
+          creditConfirmationMode: "auto_approve",
+          ...(creditsBefore !== undefined ? { creditsBefore } : {}),
+          ...(request.referenceFiles.length ? { referenceFiles: request.referenceFiles } : {}),
+        });
+        const effective = await this.configureGeneration(page, request);
+        if (request.mediaType === "video" && request.durationSeconds && effective.model) {
+          const withReference = request.referenceFiles.length > 0;
+          const accepted = durationHintsForModel(effective.model.id, withReference);
+          if (accepted.length && !accepted.includes(request.durationSeconds)) {
+            // The agent would answer with a question instead of generating; fail now, before anything is sent.
+            throw new FlowError(
+              "unsupported_option",
+              `${effective.model.label}${withReference ? " with a reference image" : ""} accepts ${accepted.join(", ")} seconds, not ${request.durationSeconds}. Nothing was submitted and no credits were spent.`,
+              [`Use durationSeconds ${accepted.join(" or ")}, omit it for the model default, or pick another model (Omni models accept 4-10 s).`],
+            );
+          }
+        }
+        await this.store.updateJob(job, "configuring", {
+          ...(effective.model ? { effectiveModel: effective.model.label, effectiveModelId: effective.model.id } : {}),
+          ...(effective.aspectRatio ? { effectiveAspectRatio: effective.aspectRatio } : {}),
+          ...(effective.outputs !== undefined ? { effectiveOutputs: effective.outputs } : {}),
+          ...(request.mediaType === "video" ? { durationSource: request.durationSeconds ? "prompt_instruction" as const : "model_default" as const } : {}),
+        });
         await this.attachReferences(page, request.referenceFiles);
-        await this.fillPrompt(
-          page,
-          `${request.mediaType === "video"
-            ? request.outputs === 1 ? "Create exactly one video" : `Create exactly ${request.outputs} videos`
-            : request.outputs === 1 ? "Create exactly one image" : `Create exactly ${request.outputs} images`}: ${request.prompt}`,
-        );
+        await this.fillPrompt(page, FlowAdapter.agentPrompt(request, {
+          ...(effective.model ? { modelLabel: effective.model.label } : {}),
+          ...(effective.aspectRatio ? { aspectRatio: effective.aspectRatio } : {}),
+        }));
+        await this.assertReferencesAttached(page, request.referenceFiles.length);
 
         const baselineSnapshots = await this.stableMediaBaseline(page, request.mediaType);
         const baseline = baselineSnapshots.length;
         const baselineMediaKeys = flattenMediaKeys(baselineSnapshots);
+        const baselineChatCards = await this.chatCardCount(page, request.mediaType);
         await this.store.updateJob(job, "submitted", {
           baselineMediaCount: baseline,
           baselineMediaKeys,
+          baselineChatCards,
           flowProjectUrl: page.url(),
         });
+        if (request.dryRun) {
+          // Everything is configured, attached and typed; stop right before the only step that costs credits.
+          const screenshot = await this.captureDiagnostic(page, `dry-run-${job.id}`);
+          await this.store.updateJob(job, "dry_run", {
+            ...(screenshot ? { diagnosticScreenshot: screenshot } : {}),
+            ...this.fallbackPatch(job),
+          });
+          // Reload so the typed prompt and the attached reference do not leak into the next request.
+          await page.reload({ waitUntil: "domcontentloaded" }).catch(() => undefined);
+          return job;
+        }
         await this.clickGenerate(page, request.mediaType, baseline, request.prompt);
-        await this.store.updateJob(job, "processing");
+        await this.store.updateJob(job, "processing", this.fallbackPatch(job));
 
         const generated = await this.waitForNewMedia(
           page,
@@ -441,19 +466,217 @@ export class FlowAdapter {
       } catch (error) {
         const screenshot = page ? await this.captureDiagnostic(page, `job-${job.id}`) : undefined;
         const message = error instanceof Error ? error.message : String(error);
-        const status = error instanceof FlowError && ["login_required", "flow_access_unavailable"].includes(error.code) ? "needs_attention" : "failed";
+        const status = error instanceof FlowError && ["login_required", "flow_access_unavailable", "user_action_required"].includes(error.code) ? "needs_attention" : "failed";
         await this.store.updateJob(job, status, {
           error: message,
           ...(screenshot ? { diagnosticScreenshot: screenshot } : {}),
+          ...(error instanceof UiChangedError && error.diagnosticBundle ? { diagnosticBundle: error.diagnosticBundle } : {}),
+          ...this.fallbackPatch(job),
         });
         throw error;
       }
     });
   }
 
+  private fallbackPatch(job: FlowJob): Partial<FlowJob> {
+    const events = drainFallbackEvents().map((event) => `${event.key}: ${event.how}`);
+    if (!events.length) return {};
+    return { selectorFallbacks: [...new Set([...(job.selectorFallbacks ?? []), ...events])] };
+  }
+
+  /**
+   * Self-diagnosis: walks home → project → agent settings → generation defaults → media picker → editor and
+   * checks every entry of the selector registry. Never types a prompt and never clicks Start generation,
+   * so it spends no credits.
+   */
+  async doctor(accountId?: string, otherServerInstances?: number[]): Promise<DoctorReport> {
+    const account = await this.store.requireAccount(accountId);
+    return this.browsers.runExclusive(account.id, async () => {
+      const page = await this.readyPage(account.id, true);
+      const checks: DoctorCheck[] = [];
+      const dismissed: string[] = [];
+      drainFallbackEvents();
+      const record = async (key: SelectorKey, options: { within?: Locator; timeoutMs?: number; skipReason?: string } = {}): Promise<Locator | null> => {
+        const spec = selectorSpec(key);
+        if (checks.some((check) => check.key === key)) return find(page, key, options.within ? { within: options.within } : {});
+        if (options.skipReason) {
+          checks.push({ key, stage: spec.stage, purpose: spec.purpose, status: "skip", detail: options.skipReason });
+          return null;
+        }
+        const result = await tryResolve(page, key, { timeoutMs: options.timeoutMs ?? 6_000, ...(options.within ? { within: options.within } : {}) });
+        if ("locator" in result) {
+          checks.push({
+            key,
+            stage: spec.stage,
+            purpose: spec.purpose,
+            status: result.strategyIndex === 0 ? "pass" : "fallback",
+            detail: `${result.strategyIndex === 0 ? "primary" : `fallback #${result.strategyIndex + 1}`}: ${result.how}`,
+          });
+          return result.locator;
+        }
+        if (spec.optional) {
+          checks.push({ key, stage: spec.stage, purpose: spec.purpose, status: "skip", detail: "not present on this screen/account (optional)" });
+          return null;
+        }
+        const bundle = await writeDiagnosticBundle(page, {
+          key,
+          purpose: spec.purpose,
+          attempts: result.attempts,
+          ...(result.missingScope ? { missingScope: result.missingScope } : {}),
+          note: "flow_doctor",
+        });
+        checks.push({
+          key,
+          stage: spec.stage,
+          purpose: spec.purpose,
+          status: "fail",
+          detail: `${result.missingScope ? `container '${result.missingScope}' missing; ` : ""}${result.attempts.map((attempt) => `${attempt.how} → ${attempt.matched}/${attempt.visible}`).join("; ")}`,
+          ...(bundle ? { diagnosticBundle: bundle } : {}),
+        });
+        return null;
+      };
+      const stage = async (name: DoctorStage, work: () => Promise<void>): Promise<void> => {
+        try {
+          await work();
+        } catch (error) {
+          if (error instanceof FlowError && error.code === "user_action_required") throw error;
+          const reason = `stage '${name}' aborted: ${(error instanceof Error ? error.message : String(error)).split("\n")[0]!.slice(0, 200)}`;
+          for (const key of SELECTOR_KEYS) {
+            const spec = selectorSpec(key);
+            if (spec.stage === name && !checks.some((check) => check.key === key)) {
+              checks.push({ key, stage: name, purpose: spec.purpose, status: spec.optional ? "skip" : "fail", detail: reason });
+            }
+          }
+        }
+      };
+
+      let creditBalance: number | undefined;
+      let videoModels: string[] | undefined;
+
+      await stage("home", async () => {
+        await page.goto(FLOW_URL, { waitUntil: "domcontentloaded" });
+        await page.locator('a[href*="/project/"]').first().waitFor({ state: "visible", timeout: 15_000 }).catch(() => undefined);
+        dismissed.push(...await dismissBlockingDialogs(page));
+        await record("projectLinks");
+        await record("newProjectButton");
+      });
+      await stage("account", async () => {
+        const chip = await record("accountChip");
+        if (!chip) return;
+        await chip.click();
+        const count = await record("creditsCount");
+        if (count) creditBalance = parseCredits(await count.innerText().catch(() => ""));
+        const close = await record("accountPanelClose");
+        if (close) await close.click().catch(() => undefined);
+        await page.waitForTimeout(300);
+        await closeOverlays(page);
+      });
+      await stage("project", async () => {
+        await this.openProject(page);
+        dismissed.push(...await dismissBlockingDialogs(page));
+        const collapsed = !(await find(page, "agentPanel", { timeoutMs: 3_000 }));
+        if (collapsed) {
+          await record("agentModeSwitch");
+          await record("agentPanelOpener");
+        }
+        await this.ensureAgentPanel(page);
+        await record("agentPanel");
+        if (!collapsed) {
+          await record("agentModeSwitch", { skipReason: "agent panel already expanded (compact prompt box not shown)" });
+          await record("agentPanelOpener", { skipReason: "agent panel already expanded" });
+        }
+        await record("composer");
+        await record("promptEditor");
+        await record("generateButton");
+        await record("addMenuTrigger");
+        await record("agentSettingsButton");
+      });
+      await stage("settings", async () => {
+        await this.openAgentSettings(page);
+        await record("settingsBack");
+        await record("confirmNever");
+        await record("videoDefaultsRow");
+        await record("imageDefaultsRow");
+      });
+      await stage("defaults", async () => {
+        const defaults = await this.openDefaults(page, "video").catch(() => undefined);
+        await record("modelOptions");
+        await record("aspectRatioOptions");
+        await record("outputCountOptions");
+        if (defaults) videoModels = defaults.models.map((option) => `${option.id}${option.selected ? " (selected)" : ""}`);
+      });
+      await this.closeAgentSettings(page).catch(() => undefined);
+      await stage("picker", async () => {
+        const trigger = await find(page, "addMenuTrigger");
+        if (!trigger) throw new Error("the '+' button is missing");
+        await trigger.click();
+        await record("mediaPicker");
+        await record("uploadButton");
+        await record("includeInPrompt", { timeoutMs: 2_000 });
+        await closeOverlays(page);
+      });
+      await stage("editor", async () => {
+        const cards = await record("videoCards", { timeoutMs: 2_000 });
+        const projectUrl = page.url();
+        if (cards) {
+          await record("galleryVideoTile", { skipReason: "not needed: the chat has a video card" });
+          const open = await record("videoCardOpen", { within: cards });
+          if (!open) return;
+          await open.click();
+        } else {
+          await record("videoCardOpen", { skipReason: "no generated video card in the current agent session" });
+          const tile = await record("galleryVideoTile", { timeoutMs: 2_000 });
+          if (!tile) {
+            for (const key of ["editorDownloadButton", "downloadOriginalItem", "editorBack"] as const) {
+              await record(key, { skipReason: "the project has no video yet, so the editor cannot be opened" });
+            }
+            return;
+          }
+          await tile.click();
+        }
+        const download = await record("editorDownloadButton", { timeoutMs: 20_000 });
+        await record("editorBack");
+        if (download) {
+          await download.click();
+          await record("downloadOriginalItem");
+          await closeOverlays(page);
+        }
+        if (page.url() !== projectUrl) await page.goBack({ waitUntil: "domcontentloaded" }).catch(() => undefined);
+      });
+
+      const order = new Map(SELECTOR_KEYS.map((key, index) => [key as string, index]));
+      checks.sort((left, right) => (order.get(left.key) ?? 0) - (order.get(right.key) ?? 0));
+      const summary = { pass: 0, fallback: 0, fail: 0, skip: 0 };
+      for (const check of checks) summary[check.status] += 1;
+      const width = Math.max(...checks.map((check) => check.key.length));
+      const table = [
+        `${"selector".padEnd(width)}  status    stage     detail`,
+        ...checks.map((check) => `${check.key.padEnd(width)}  ${check.status.toUpperCase().padEnd(8)}  ${check.stage.padEnd(8)}  ${check.detail}`),
+        "",
+        `pass ${summary.pass} · fallback ${summary.fallback} · fail ${summary.fail} · skip ${summary.skip}`,
+      ].join("\n");
+      drainFallbackEvents();
+      return {
+        ok: summary.fail === 0,
+        mcpVersion: VERSION,
+        accountId: account.id,
+        url: page.url(),
+        language: await page.locator("html").getAttribute("lang").then((value) => value || "unknown").catch(() => "unknown"),
+        checkedAt: new Date().toISOString(),
+        summary,
+        ...(creditBalance !== undefined ? { creditBalance } : {}),
+        ...(videoModels ? { videoModels } : {}),
+        dialogsDismissed: dismissed,
+        ...(otherServerInstances ? { otherServerInstances } : {}),
+        checks,
+        table,
+      };
+    });
+  }
+
   async refreshJob(jobId: string, timeoutSeconds = 15): Promise<FlowJob> {
     const job = await this.store.getJob(jobId);
-    if (["completed", "failed", "needs_attention"].includes(job.status)) return job;
+    if (["completed", "failed", "needs_attention", "dry_run"].includes(job.status)) return job;
     return this.browsers.runExclusive(job.accountId, async () => {
       const page = await this.readyPage(job.accountId, true, job.flowProjectUrl);
       if (job.status === "ready" && job.generatedAssets?.length) {
@@ -502,6 +725,7 @@ export class FlowAdapter {
   }
 
   private async finalizeReadyJob(page: Page, job: FlowJob, timeoutSeconds: number): Promise<FlowJob> {
+    await this.recordSpend(page, job);
     if (job.mediaType === "video" && job.upscale !== "none" && !job.chosenUpscale) {
       await this.store.updateJob(job, "upscaling");
       const upscaled = await this.upscaleLatest(page, job, job.upscale, timeoutSeconds);
@@ -514,6 +738,30 @@ export class FlowAdapter {
       await this.store.updateJob(job, "completed");
     }
     return job;
+  }
+
+  /** Records balance after the job and any output Flow produced beyond the request. Never throws. */
+  private async recordSpend(page: Page, job: FlowJob): Promise<void> {
+    try {
+      const patch: Partial<FlowJob> = {};
+      if (job.baselineChatCards !== undefined) {
+        const produced = (await this.chatCardCount(page, job.mediaType)) - job.baselineChatCards;
+        if (produced > job.outputs) {
+          patch.extraOutputsDetected = produced - job.outputs;
+          patch.warnings = [...new Set([...(job.warnings ?? []), `Flow produced ${produced} ${job.mediaType} card(s) for a request of ${job.outputs}.`])];
+        }
+      }
+      if (job.creditsBefore !== undefined && job.creditsAfter === undefined) {
+        const after = await this.readCredits(page);
+        if (after !== undefined) {
+          patch.creditsAfter = after;
+          patch.creditsSpent = job.creditsBefore - after;
+        }
+      }
+      if (Object.keys(patch).length) await this.store.updateJob(job, job.status, patch);
+    } catch {
+      // Reporting only.
+    }
   }
 
   private async readyPage(accountId: string, requireLogin: boolean, url?: string): Promise<Page> {
@@ -572,11 +820,9 @@ export class FlowAdapter {
 
   private async hasWorkspace(page: Page): Promise<boolean> {
     if (/(?:\/tools\/flow)?\/project\//i.test(page.url())) return true;
-    if (await firstVisible([this.promptLocator(page)])) return true;
+    if (await find(page, "promptEditor")) return true;
     if (await page.locator('a[href*="/project/"]').count().catch(() => 0)) return true;
-    const createControls = page.locator("button").filter({ has: page.locator(ICON, { hasText: /^add_2$/ }) });
-    if ((await createControls.count().catch(() => 0)) > 0) return true;
-    return (await page.getByRole("button", { name: NEW_PROJECT_NAME }).count().catch(() => 0)) > 0;
+    return Boolean(await find(page, "newProjectButton", { allowHidden: true }));
   }
 
   private async isSignedIn(page: Page): Promise<boolean> {
@@ -588,25 +834,13 @@ export class FlowAdapter {
     if (signIn) return false;
     const body = (await page.locator("body").innerText().catch(() => "")).slice(0, 8_000);
     if (LOGIN_TEXT.test(body)) return false;
-    if (await firstVisible([this.promptLocator(page)])) return true;
+    if (await find(page, "promptEditor")) return true;
     const accountControl = await firstVisible([
       page.locator('button[aria-label*="Google Account" i], a[aria-label*="Google Account" i]'),
       page.locator('img[alt*="profile" i], img[alt*="account" i]'),
       page.locator('button img[src*="googleusercontent.com/a/"]'),
     ]);
     return Boolean(accountControl);
-  }
-
-  private promptLocator(page: Page): Locator {
-    return page.locator([
-      'textarea[placeholder*="prompt" i]',
-      'textarea[placeholder*="describe" i]',
-      '[contenteditable="true"][role="textbox"]',
-      '[contenteditable="true"][data-placeholder*="prompt" i]',
-      // 2026 Flow UI: a ProseMirror editor with no role, placeholder or aria-label.
-      '.ProseMirror[contenteditable="true"]',
-      "textarea",
-    ].join(", "));
   }
 
   private async openProject(page: Page, projectName?: string): Promise<void> {
@@ -617,394 +851,333 @@ export class FlowAdapter {
     }
     // Inside a project the editor hydrates after domcontentloaded; a single check misses it.
     const insideProject = /\/project\//i.test(page.url());
-    if (insideProject ? await this.waitForPrompt(page, 20_000) : await firstVisible([this.promptLocator(page)])) return;
+    if (await this.waitForPrompt(page, insideProject ? 20_000 : 0)) {
+      await dismissBlockingDialogs(page);
+      return;
+    }
+    await dismissBlockingDialogs(page);
     if (insideProject) {
       // The agent panel (with the prompt box) may have been closed or the tab frozen: a reload restores both.
       await page.reload({ waitUntil: "domcontentloaded" }).catch(() => undefined);
-      if (await this.waitForPrompt(page, 20_000)) return;
+      if (await this.waitForPrompt(page, 20_000)) {
+        await dismissBlockingDialogs(page);
+        return;
+      }
     }
 
-    await Promise.race([
-      page.locator('a[href*="/project/"]').first().waitFor({ state: "visible", timeout: 8_000 }),
-      page.locator("button").filter({ has: page.locator(ICON, { hasText: /^add_2$/ }) }).last()
-        .waitFor({ state: "visible", timeout: 8_000 }),
-    ]).catch(() => undefined);
+    // Project cards render after the "New project" button: wait for them, otherwise a slow home page would be
+    // mistaken for an empty account and a new project would be created on every call.
+    const hasProjects = Boolean(await find(page, "projectLinks", { timeoutMs: 12_000 }));
+    await dismissBlockingDialogs(page);
 
     if (projectName) {
       const project = await firstVisible([
-        page.getByRole("link", { name: new RegExp(projectName, "i") }),
-        page.getByRole("button", { name: new RegExp(projectName, "i") }),
+        page.getByRole("link", { name: new RegExp(this.escapeRegex(projectName), "i") }),
+        page.getByRole("button", { name: new RegExp(this.escapeRegex(projectName), "i") }),
         page.getByText(projectName, { exact: false }),
       ]);
       if (project) {
         await project.click();
-        if (await this.waitForPrompt(page)) return;
+        if (await this.waitForPrompt(page)) {
+          await dismissBlockingDialogs(page);
+          return;
+        }
       }
     }
 
-    const recentProject = await firstVisible([
-      page.locator('a[href*="/project/"]').last(),
-    ]);
+    const recentProject = hasProjects ? await find(page, "projectLinks", { timeoutMs: 3_000 }) : null;
     if (recentProject) {
       await recentProject.click();
-      if (await this.waitForPrompt(page)) return;
-    }
-
-    const create = await firstVisible([
-      page.getByRole("button", { name: NEW_PROJECT_NAME }),
-      page.locator("button").filter({ has: page.locator(ICON, { hasText: /^add_2$/ }) }).last(),
-      page.getByText(/\+\s*new project|new project/i),
-    ]);
-    if (!create) {
-      throw new FlowError(
-        "ui_changed",
-        "Could not find a Flow project or the New project control.",
-        ["Reconnect with flow_begin_account_connection and flow_complete_account_connection, then retry."],
-      );
-    }
-    await create.click();
-    if (!(await this.waitForPrompt(page))) {
-      throw new FlowError("ui_changed", "A Flow project opened, but the prompt editor could not be located.");
-    }
-  }
-
-  private async waitForPrompt(page: Page, timeoutMs = 30_000): Promise<boolean> {
-    const deadline = Date.now() + timeoutMs;
-    while (Date.now() < deadline) {
-      if (await firstVisible([this.promptLocator(page)])) return true;
-      await page.waitForTimeout(500);
-    }
-    return false;
-  }
-
-  private async configureGeneration(page: Page, request: GenerationRequest): Promise<void> {
-    const durationHints = uniqueNumbers((await page.locator("body").innerText().catch(() => ""))
-      .split(/\n+/)
-      .map((text) => parseDurationSeconds(text))
-      .filter((value): value is number => value !== undefined));
-    if (await this.openAgentSettings(page)) {
-      await this.configureAgentGeneration(page, request, durationHints);
-      return;
-    }
-
-    const settings = await firstVisible([
-      page.getByRole("button", { name: /settings|options|generation settings/i }).last(),
-      page.getByRole("button", { name: /nano banana|veo|omni|image|video/i }).last(),
-    ]);
-    if (!settings) {
-      throw new FlowError("ui_changed", "Could not find Flow's generation settings/model control.");
-    }
-    await settings.click();
-    await page.waitForTimeout(300);
-
-    await this.clickChoice(page, request.mediaType === "video" ? /^video$/i : /^image$/i, "media type");
-    if (request.model && request.model !== "ui-default") {
-      await this.openAndChoose(page, /model/i, new RegExp(this.escapeRegex(request.model), "i"), "model");
-    }
-    if (request.aspectRatio && request.aspectRatio !== "ui-default") {
-      await this.openAndChoose(
-        page,
-        /aspect ratio|orientation/i,
-        new RegExp(`^${this.escapeRegex(request.aspectRatio)}$`, "i"),
-        "aspect ratio",
-      );
-    }
-    if (request.mediaType === "video" && request.durationSeconds) {
-      await this.openAndChoose(
-        page,
-        /duration|length/i,
-        new RegExp(`^${request.durationSeconds}\\s*(?:s|sec|seconds?)$`, "i"),
-        "duration",
-      );
-    }
-    await this.openAndChoose(
-      page,
-      /outputs?|variations?/i,
-      new RegExp(`^${request.outputs}(?:\\s+outputs?)?$`, "i"),
-      "output count",
-    );
-    await closeOverlays(page);
-  }
-
-  private async openAgentSettings(page: Page): Promise<boolean> {
-    const tune = await firstVisible([
-      page.locator("button").filter({ has: page.locator(ICON, { hasText: /^tune$/ }) }),
-      page.locator("button").filter({ has: page.locator(ICON, { hasText: /^settings_2$/ }) }),
-    ]);
-    if (!tune) return false;
-    await tune.click();
-    await page.waitForTimeout(400);
-    return (await page.locator(OPTION_GROUP).count()) >= 2;
-  }
-
-  private async readAgentSettings(page: Page, durationHints: number[]): Promise<AgentSettingsCapabilities> {
-    const ratioGroups: string[][] = [];
-    const outputGroups: number[][] = [];
-    const tablists = page.locator(OPTION_GROUP);
-    const tablistCount = await tablists.count();
-    for (let index = 0; index < tablistCount; index += 1) {
-      const list = tablists.nth(index);
-      if (!(await list.isVisible().catch(() => false))) continue;
-      const labels = await visibleText(list.locator(OPTION_ITEM));
-      const ratios = unique(labels.flatMap((label) => label.match(/\b(?:16:9|9:16|1:1|4:3|3:4)\b/g) ?? []));
-      if (ratios.length) ratioGroups.push(ratios);
-      const outputs = uniqueNumbers(labels.map(parseOutputCount).filter((value): value is number => value !== undefined));
-      if (outputs.length && outputs.every((value) => value >= 1 && value <= 4)) outputGroups.push(outputs);
-    }
-
-    const modelGroups: CapabilityOption[][] = [];
-    const dropdowns = page.locator('button[aria-haspopup="menu"]');
-    const dropdownCount = await dropdowns.count();
-    for (let index = 0; index < dropdownCount; index += 1) {
-      const dropdown = dropdowns.nth(index);
-      if (!(await dropdown.isVisible().catch(() => false))) continue;
-      const selectedLabel = cleanCapabilityLabel(await dropdown.innerText().catch(() => ""));
-      if (!/(?:banana|omni|veo|imagen)/i.test(selectedLabel)) continue;
-      await dropdown.click();
-      await page.waitForTimeout(300);
-      const labels = await visibleText(page.locator(MENU_ITEM));
-      const options = labels
-        .map(cleanCapabilityLabel)
-        .filter((label) => /(?:banana|omni|veo|imagen)/i.test(label))
-        .map((label) => ({
-          id: normalizeCapabilityId(label),
-          label,
-          selected: normalizeCapabilityId(label) === normalizeCapabilityId(selectedLabel),
-        }));
-      if (options.length) modelGroups.push(options);
-      await closeOverlays(page);
-    }
-
-    return {
-      models: {
-        image: modelGroups[0] ?? [],
-        video: modelGroups.at(-1) ?? [],
-      },
-      ratios: {
-        image: ratioGroups[0] ?? [],
-        video: ratioGroups.at(-1) ?? [],
-      },
-      outputs: {
-        image: outputGroups[0] ?? [],
-        video: outputGroups.at(-1) ?? [],
-      },
-      durationSeconds: uniqueNumbers(durationHints),
-    };
-  }
-
-  private async configureAgentGeneration(
-    page: Page,
-    request: GenerationRequest,
-    durationHints: number[],
-  ): Promise<void> {
-    const capabilities = await this.readAgentSettings(page, durationHints);
-    const media = request.mediaType;
-    const modelOptions = capabilities.models[media];
-    if (request.model && request.model !== "ui-default") {
-      const requestedId = normalizeCapabilityId(request.model);
-      const requested = modelOptions.find((option) => option.id === requestedId);
-      if (!requested) {
-        throw new FlowError(
-          "unsupported_option",
-          `Model '${request.model}' is not offered for ${media} generation.`,
-          modelOptions.map((option) => `${option.id} (${option.label})`),
-        );
-      }
-      if (!requested.selected) {
-        const modelButtons = page.locator('button[aria-haspopup="menu"]').filter({ hasText: /banana|omni|veo|imagen/i });
-        const target = await firstVisible([
-          page.locator(`button.${media}-model-picker-button`),
-          media === "image" ? modelButtons.first() : modelButtons.last(),
-        ]);
-        if (!target) throw new FlowError("ui_changed", `Could not find the ${media} model dropdown.`);
-        await target.click();
-        await page.waitForTimeout(300);
-        const items = page.locator(MENU_ITEM);
-        let choice: Locator | null = null;
-        const count = await items.count();
-        for (let index = 0; index < count; index += 1) {
-          const item = items.nth(index);
-          if (!await item.isVisible().catch(() => false)) continue;
-          if (normalizeCapabilityId(await item.innerText().catch(() => "")) === requestedId) {
-            choice = item;
-            break;
-          }
-        }
-        if (!choice) throw new FlowError("ui_changed", `Flow listed '${requested.label}', but its menu item disappeared.`);
-        await choice.click();
-      }
-    }
-
-    if (request.aspectRatio && request.aspectRatio !== "ui-default") {
-      await this.chooseAgentTab(page, request.aspectRatio, media, "aspect ratio", (label) => label.includes(":"));
-    }
-    await this.chooseAgentTab(
-      page,
-      String(request.outputs),
-      media,
-      "output count",
-      (label) => label.split(/\s+/).some((part) => parseOutputCount(part) !== undefined),
-      (label) => parseOutputCount(label) === request.outputs,
-    );
-
-    if (request.mediaType === "video" && request.durationSeconds) {
-      if (!capabilities.durationSeconds.length) {
-        throw new FlowError(
-          "unsupported_option",
-          "The current Flow Agent UI does not expose a selectable video duration. Omit durationSeconds to use the selected model's Flow default.",
-        );
-      }
-      if (!capabilities.durationSeconds.includes(request.durationSeconds)) {
-        throw new FlowError(
-          "unsupported_option",
-          `The current video configuration offers ${capabilities.durationSeconds.join(", ")} seconds, not ${request.durationSeconds} seconds.`,
-        );
-      }
-    }
-
-    // Save is the settings button without an icon. The last visible button can be "Start generation",
-    // which would spend credits before the prompt is filled.
-    const save = await firstVisible([settingsSaveButton(page)]);
-    if (!save) throw new FlowError("ui_changed", "Could not find the agent-settings save control.");
-    await save.click();
-    await page.waitForTimeout(500);
-    const back = await lastVisible(page.locator("button").filter({ has: page.locator(ICON, { hasText: /^arrow_back$/ }) }));
-    if (back) await back.click().catch(() => undefined);
-  }
-
-  private async chooseAgentTab(
-    page: Page,
-    requested: string,
-    media: MediaType,
-    label: string,
-    groupPredicate: (text: string) => boolean,
-    choicePredicate: (text: string) => boolean = (text) => cleanCapabilityLabel(text) === requested,
-  ): Promise<void> {
-    const groups: Locator[] = [];
-    const tablists = page.locator(OPTION_GROUP);
-    const count = await tablists.count();
-    for (let index = 0; index < count; index += 1) {
-      const list = tablists.nth(index);
-      if (!await list.isVisible().catch(() => false)) continue;
-      const text = (await list.innerText().catch(() => "")).replace(/\s+/g, " ");
-      if (groupPredicate(text)) groups.push(list);
-    }
-    const group = media === "image" ? groups[0] : groups.at(-1);
-    if (!group) throw new FlowError("unsupported_option", `Flow did not expose a ${media} ${label} control.`);
-    const tabs = group.locator(OPTION_ITEM);
-    const tabCount = await tabs.count();
-    for (let index = 0; index < tabCount; index += 1) {
-      const tab = tabs.nth(index);
-      if (choicePredicate(await tab.innerText().catch(() => ""))) {
-        await tab.click();
+      if (await this.waitForPrompt(page)) {
+        await dismissBlockingDialogs(page);
         return;
       }
     }
-    throw new FlowError("unsupported_option", `The requested ${label} '${requested}' is not offered for ${media}.`);
+
+    if (hasProjects) {
+      // Projects exist but none opened: that is a UI change, not a reason to litter the account with new projects.
+      await need(page, "promptEditor", { timeoutMs: 0, note: "a project card was clicked but the project workspace (prompt editor) did not open" });
+      return;
+    }
+    const create = await need(page, "newProjectButton", { note: "no Flow project could be opened and the New project control was not found" });
+    await create.click();
+    if (!(await this.waitForPrompt(page))) {
+      await need(page, "promptEditor", { note: "a Flow project opened, but the prompt editor could not be located" });
+    }
+    await dismissBlockingDialogs(page);
   }
 
-  private async openAndChoose(page: Page, controlName: RegExp, choice: RegExp, label: string): Promise<void> {
-    let selected = await this.tryClickChoice(page, choice);
-    if (selected) return;
-    const control = await firstVisible([
-      page.getByRole("button", { name: controlName }),
-      page.getByText(controlName),
-    ]);
-    if (control) {
-      await control.click();
-      await page.waitForTimeout(250);
-      selected = await this.tryClickChoice(page, choice);
+  private async waitForPrompt(page: Page, timeoutMs = 30_000): Promise<boolean> {
+    return Boolean(await find(page, "promptEditor", { timeoutMs }));
+  }
+
+  /** Makes sure the agent side panel (chat + settings + prompt box) is expanded and returns it. */
+  private async ensureAgentPanel(page: Page): Promise<Locator> {
+    await dismissBlockingDialogs(page);
+    let panel = await find(page, "agentPanel", { timeoutMs: 3_000 });
+    if (panel) return panel;
+    for (let attempt = 0; attempt < 2 && !panel; attempt += 1) {
+      // Compact layout: the agent lives in the bottom prompt box behind the spark switch.
+      const agentSwitch = await find(page, "agentModeSwitch", { timeoutMs: 2_000 });
+      if (agentSwitch && !(await isOn(agentSwitch))) {
+        await agentSwitch.click();
+        await page.waitForTimeout(600);
+      }
+      const opener = await find(page, "agentPanelOpener", { timeoutMs: 3_000 });
+      if (opener) {
+        await opener.click();
+        panel = await find(page, "agentPanel", { timeoutMs: 8_000 });
+      }
+      if (!panel && attempt === 0) {
+        await page.reload({ waitUntil: "domcontentloaded" }).catch(() => undefined);
+        await this.waitForPrompt(page, 20_000);
+        await dismissBlockingDialogs(page);
+        panel = await find(page, "agentPanel", { timeoutMs: 3_000 });
+      }
     }
-    if (!selected) {
+    return panel ?? need(page, "agentPanel", { timeoutMs: 0, note: "the Flow Agent side panel is collapsed and could not be expanded" });
+  }
+
+  private async settingsView(page: Page): Promise<"chat" | "root" | "defaults"> {
+    if (await find(page, "videoDefaultsRow")) return "root";
+    if (await find(page, "modelOptions")) return "defaults";
+    return "chat";
+  }
+
+  /** Leaves the agent panel on the settings root view (confirm policy + defaults rows). */
+  private async openAgentSettings(page: Page): Promise<void> {
+    await this.ensureAgentPanel(page);
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      const view = await this.settingsView(page);
+      if (view === "root") return;
+      if (view === "defaults") {
+        await (await need(page, "settingsBack")).click();
+      } else {
+        await closeOverlays(page);
+        await (await need(page, "agentSettingsButton", { note: "opening Flow Agent settings" })).click();
+      }
+      if (await find(page, "videoDefaultsRow", { timeoutMs: 6_000 })) return;
+    }
+    await need(page, "videoDefaultsRow", { timeoutMs: 0, note: "the Agent settings button was clicked but the settings view did not appear" });
+  }
+
+  /** Returns from any settings view to the chat (where the prompt box is). */
+  private async closeAgentSettings(page: Page): Promise<void> {
+    for (let attempt = 0; attempt < 3; attempt += 1) {
+      if (await this.settingsView(page) === "chat") break;
+      const back = await find(page, "settingsBack");
+      if (!back) break;
+      await back.click();
+      await page.waitForTimeout(500);
+    }
+    await need(page, "promptEditor", { note: "returning from Flow Agent settings to the chat" });
+  }
+
+  /** Opens one media type's defaults (from the settings root), reads them and stays on that view. */
+  private async openDefaults(page: Page, media: MediaType): Promise<GenerationDefaults> {
+    if (await this.settingsView(page) !== "root") await this.openAgentSettings(page);
+    await (await need(page, media === "video" ? "videoDefaultsRow" : "imageDefaultsRow")).click();
+    return this.readOpenDefaults(page, media);
+  }
+
+  private async readOpenDefaults(page: Page, media: MediaType): Promise<GenerationDefaults> {
+    const note = `reading the ${media} generation defaults`;
+    const models = (await readOptions((await needResolution(page, "modelOptions", { note })).all)).map((raw) => {
+      const parsed = parseModelOptionText(raw.text, raw.label);
+      return {
+        id: normalizeCapabilityId(parsed.label),
+        label: parsed.label,
+        selected: raw.selected,
+        ...(parsed.note ? { note: parsed.note } : {}),
+      };
+    }).filter((option) => option.id);
+    const ratios = (await readOptions((await needResolution(page, "aspectRatioOptions", { note })).all)).flatMap((raw) => {
+      const value = parseAspectRatio(raw.label || raw.text);
+      return value ? [{ value, selected: raw.selected }] : [];
+    });
+    const outputs = (await readOptions((await needResolution(page, "outputCountOptions", { note })).all)).flatMap((raw) => {
+      const value = parseOutputCount(raw.label || raw.text);
+      return value !== undefined ? [{ value, selected: raw.selected }] : [];
+    });
+    return { models, ratios, outputs };
+  }
+
+  /** Reads one media type's defaults and returns to the settings root. */
+  private async readDefaults(page: Page, media: MediaType): Promise<GenerationDefaults> {
+    const defaults = await this.openDefaults(page, media);
+    await (await need(page, "settingsBack")).click();
+    await need(page, "videoDefaultsRow", { note: "returning from the generation defaults to the settings root" });
+    return defaults;
+  }
+
+  private async clickOption(page: Page, key: SelectorKey, matches: (label: string) => boolean, what: string): Promise<void> {
+    const resolution = await needResolution(page, key, { note: `selecting ${what}` });
+    const options = await readOptions(resolution.all);
+    const index = options.findIndex((raw) => matches(raw.label || raw.text));
+    if (index < 0) throw new FlowError("ui_changed", `Flow listed ${what}, but the option disappeared before it could be selected.`);
+    await resolution.all.nth(index).click();
+    await page.waitForTimeout(500);
+  }
+
+  /**
+   * Sets model / aspect ratio / output count in the agent's defaults for this media type, re-reads the
+   * view to prove Flow kept them, and returns what is really selected (reported back in the job).
+   */
+  private async configureGeneration(page: Page, request: GenerationRequest): Promise<EffectiveSettings> {
+    const media = request.mediaType;
+    await this.openAgentSettings(page);
+    let defaults = await this.openDefaults(page, media);
+
+    let wantedModel: CapabilityOption | undefined;
+    if (request.model && request.model !== "ui-default") {
+      wantedModel = matchModelOption(defaults.models, request.model);
+      if (!wantedModel) {
+        await this.closeAgentSettings(page).catch(() => undefined);
+        throw new FlowError(
+          "unsupported_option",
+          `Model '${request.model}' is not offered for ${media} generation on this account. Available: ${defaults.models.map((option) => option.id).join(", ") || "none"}.`,
+          defaults.models.map((option) => `${option.id} (${option.label}${option.note ? ` – ${option.note}` : ""})`),
+        );
+      }
+      if (!wantedModel.selected) {
+        const id = wantedModel.id;
+        await this.clickOption(page, "modelOptions", (label) => normalizeCapabilityId(parseModelOptionText(label).label) === id, `model '${wantedModel.label}'`);
+      }
+    }
+    if (request.aspectRatio && request.aspectRatio !== "ui-default") {
+      const ratio = defaults.ratios.find((option) => option.value === request.aspectRatio);
+      if (!ratio) {
+        await this.closeAgentSettings(page).catch(() => undefined);
+        throw new FlowError(
+          "unsupported_option",
+          `Aspect ratio '${request.aspectRatio}' is not offered for ${media}. Available: ${defaults.ratios.map((option) => option.value).join(", ") || "none"}.`,
+        );
+      }
+      if (!ratio.selected) await this.clickOption(page, "aspectRatioOptions", (label) => parseAspectRatio(label) === request.aspectRatio, `aspect ratio ${request.aspectRatio}`);
+    }
+    // Always pinned, even at 1: a leftover "x4" default would multiply the credit cost.
+    const output = defaults.outputs.find((option) => option.value === request.outputs);
+    if (!output) {
+      await this.closeAgentSettings(page).catch(() => undefined);
       throw new FlowError(
         "unsupported_option",
-        `The requested ${label} was not offered by the current Flow UI for this account or generation mode.`,
-        ["Call flow_inspect_account to see visible controls, or use ui-default where supported."],
+        `Output count ${request.outputs} is not offered for ${media}. Available: ${defaults.outputs.map((option) => option.value).join(", ") || "none"}.`,
       );
     }
+    if (!output.selected) await this.clickOption(page, "outputCountOptions", (label) => parseOutputCount(label) === request.outputs, `output count ${request.outputs}`);
+
+    defaults = await this.readOpenDefaults(page, media);
+    const selectedModel = defaults.models.find((option) => option.selected);
+    const selectedRatio = defaults.ratios.find((option) => option.selected)?.value;
+    const selectedOutputs = defaults.outputs.find((option) => option.selected)?.value;
+    const mismatches: string[] = [];
+    if (wantedModel && selectedModel?.id !== wantedModel.id) mismatches.push(`model is '${selectedModel?.label ?? "unknown"}' instead of '${wantedModel.label}'`);
+    if (request.aspectRatio && request.aspectRatio !== "ui-default" && selectedRatio !== request.aspectRatio) mismatches.push(`aspect ratio is '${selectedRatio ?? "unknown"}' instead of '${request.aspectRatio}'`);
+    if (selectedOutputs !== request.outputs) mismatches.push(`output count is '${selectedOutputs ?? "unknown"}' instead of ${request.outputs}`);
+    await this.closeAgentSettings(page);
+    if (mismatches.length) {
+      throw new FlowError("generation_failed", `Flow did not keep the requested generation settings (${mismatches.join("; ")}). Nothing was submitted and no credits were spent.`);
+    }
+    return {
+      ...(selectedModel ? { model: selectedModel } : {}),
+      ...(selectedRatio ? { aspectRatio: selectedRatio } : {}),
+      ...(selectedOutputs !== undefined ? { outputs: selectedOutputs } : {}),
+    };
   }
 
-  private async clickChoice(page: Page, choice: RegExp, label: string): Promise<void> {
-    if (!(await this.tryClickChoice(page, choice))) {
-      throw new FlowError("ui_changed", `Could not select Flow ${label}.`);
+  /** Credit balance from the account panel; undefined when Flow does not show it. Never throws. */
+  private async readCredits(page: Page): Promise<number | undefined> {
+    try {
+      await dismissBlockingDialogs(page);
+      const chip = await find(page, "accountChip");
+      if (!chip) return undefined;
+      await chip.click();
+      const count = await find(page, "creditsCount", { timeoutMs: 5_000 });
+      const text = count ? await count.innerText().catch(() => "") : "";
+      const close = await find(page, "accountPanelClose");
+      if (close) await close.click().catch(() => undefined);
+      await page.waitForTimeout(300);
+      await closeOverlays(page);
+      return parseCredits(text);
+    } catch (error) {
+      if (error instanceof FlowError && error.code === "user_action_required") throw error;
+      await closeOverlays(page).catch(() => undefined);
+      return undefined;
     }
   }
 
-  private async tryClickChoice(page: Page, choice: RegExp): Promise<boolean> {
-    const candidate = await firstVisible([
-      page.getByRole("option", { name: choice }),
-      page.getByRole("menuitem", { name: choice }),
-      page.getByRole("button", { name: choice }),
-      page.getByText(choice, { exact: true }),
-    ]);
-    if (!candidate) return false;
-    await candidate.click();
-    await page.waitForTimeout(200);
-    return true;
+  private async chatCardCount(page: Page, type: MediaType): Promise<number> {
+    const selector = type === "video" ? "flow-a2ui-video-option" : "flow-a2ui-image-option";
+    return page.locator(selector).count().catch(() => 0);
   }
 
   private async attachReferences(page: Page, files: string[]): Promise<void> {
     if (!files.length) return;
     for (const file of files) await access(file);
-    let input = page.locator('input[type="file"]');
-    if ((await input.count()) === 0) {
-      const add = await firstVisible([
-        page.getByRole("button", { name: /add.*(?:image|media|ingredient|reference|frame)|upload/i }),
-        page.getByText(/add.*(?:image|media|ingredient|reference|frame)|upload/i),
-      ]);
-      if (add) await add.click();
-      input = page.locator('input[type="file"]');
-    }
-    if ((await input.count()) === 0) {
-      // 2026 UI: composer "add" (aria-haspopup) opens a media picker whose "upload" button opens a native file chooser.
-      const composerAdd = await lastVisible(page.locator("button[aria-haspopup]").filter({ has: page.locator(ICON, { hasText: /^add$/ }) }));
-      if (composerAdd) {
-        await composerAdd.click();
-        await page.waitForTimeout(600);
+    await this.ensureAgentPanel(page);
+    // The composer "+" opens a media picker whose upload button opens a native file chooser.
+    await (await need(page, "addMenuTrigger", { note: "attaching reference files" })).click();
+    await need(page, "mediaPicker", { note: "the '+' button was clicked but the media picker did not open" });
+    const upload = await need(page, "uploadButton", { note: "attaching reference files" });
+    const [chooser] = await Promise.all([page.waitForEvent("filechooser", { timeout: 15_000 }), upload.click()]);
+    await chooser.setFiles(files);
+    await page.waitForTimeout(1_500);
+    // First upload per account shows a usage-rights notice (Cancel / Agree). That is the owner's decision:
+    // it is only clicked when FLOW_MCP_ACCEPT_UPLOAD_NOTICE=1. Hover tooltips are overlay panes too, so
+    // panes are picked by content, never just "the last one".
+    const notice = page.locator(".cdk-overlay-pane").filter({ hasNot: page.locator('[role="option"]') }).filter({ has: page.locator("button") }).last();
+    if ((await notice.count()) && (await notice.locator("button").count()) === 2) {
+      if (process.env.FLOW_MCP_ACCEPT_UPLOAD_NOTICE !== "1") {
+        const text = (await notice.innerText().catch(() => "")).replace(/\s+/g, " ").slice(0, 240);
+        throw new FlowError(
+          "user_action_required",
+          `Flow is asking the account owner to accept a notice before uploading: "${text}"`,
+          ["Upload any file once in Flow with the account's own browser and answer the notice, or set FLOW_MCP_ACCEPT_UPLOAD_NOTICE=1 to let the MCP accept it."],
+        );
       }
-      const upload = await firstVisible([
-        page.locator(".cdk-overlay-pane button, [role='menuitem']").filter({ has: page.locator(ICON, { hasText: /^(?:upload|upload_file|file_upload)$/ }) }),
-      ]);
-      if (upload) {
-        const [chooser] = await Promise.all([page.waitForEvent("filechooser", { timeout: 15_000 }), upload.click()]);
-        await chooser.setFiles(files);
-        await page.waitForTimeout(1_500);
-        // First upload per account shows a usage-rights notice (Cancel / Agree); the account owner agreed to it.
-        // Hover tooltips are overlay panes too: pick panes by content, never just the last one.
-        const notice = page.locator(".cdk-overlay-pane").filter({ hasNot: page.locator('[role="option"]') }).filter({ has: page.locator("button") }).last();
-        if ((await notice.count()) && (await notice.locator("button").count()) === 2) {
-          await notice.locator("button").last().click();
-          await page.waitForTimeout(2_000);
-        }
-        // Uploads land in the picker; each must be selected and then "included in the prompt".
-        const picker = page.locator(".cdk-overlay-pane").filter({ has: page.locator('[role="option"]') }).last();
-        for (const file of files) {
-          const option = picker.locator('[role="option"]').filter({ hasText: path.basename(file) }).first();
-          await option.waitFor({ state: "visible", timeout: 30_000 });
-          // Selection is a CSS class (aria-selected stays "false"); clicking an active item would toggle it off.
-          const selected = (await option.getAttribute("aria-selected")) === "true" || /\basset-item-active\b/.test((await option.getAttribute("class")) ?? "");
-          if (!selected) await option.click();
-        }
-        const include = await firstVisible([
-          picker.locator("button.detail-add-to-prompt-btn"),
-          picker.locator("button:not([role])").filter({ hasNot: page.locator(ICON) }).last(),
-        ]);
-        if (!include) throw new FlowError("ui_changed", "Reference uploaded, but Flow's include-in-prompt control was not found.");
-        // Stays disabled until the upload finishes processing.
-        await include.click({ timeout: 90_000 });
-        await page.waitForTimeout(1_000);
-        await closeOverlays(page);
-        return;
-      }
-      throw new FlowError("ui_changed", "Reference files were supplied, but Flow's file input could not be found.");
+      await notice.locator("button").last().click();
+      await page.waitForTimeout(2_000);
     }
-    await input.last().setInputFiles(files);
+    // Uploads land in the picker; each must be selected and then "included in the prompt".
+    const picker = await need(page, "mediaPicker", { note: "selecting the uploaded reference" });
+    for (const file of files) {
+      // Flow truncates long names in the list, so match on a prefix.
+      const option = picker.locator('[role="option"]').filter({ hasText: path.basename(file).slice(0, 24) }).first();
+      await option.waitFor({ state: "visible", timeout: 30_000 });
+      // Selection is a CSS class (aria-selected stays "false"); clicking an active item would toggle it off.
+      const selected = (await option.getAttribute("aria-selected")) === "true" || /\basset-item-active\b/.test((await option.getAttribute("class")) ?? "");
+      if (!selected) await option.click();
+    }
+    const include = await need(page, "includeInPrompt", { note: "the reference was uploaded but the include-in-prompt control was not found" });
+    // Stays disabled until the upload finishes processing.
+    await include.click({ timeout: 90_000 });
     await page.waitForTimeout(1_000);
+    await closeOverlays(page);
+  }
+
+  /** Credit guard: never submit a prompt that silently lost its reference image. */
+  private async assertReferencesAttached(page: Page, expected: number): Promise<void> {
+    if (!expected) return;
+    const composer = await need(page, "composer");
+    const attached = await composer.locator('[class*="ingredient"], [class*="chip"], [class*="attachment"], img').count().catch(() => 0);
+    if (attached >= 1) return;
+    const bundle = await writeDiagnosticBundle(page, {
+      key: "composer",
+      purpose: "reference chip inside the prompt box",
+      attempts: [{ how: 'composer [class*="ingredient"], [class*="chip"], [class*="attachment"], img', matched: attached, visible: attached }],
+      note: `${expected} reference file(s) were uploaded but no chip is visible in the prompt box`,
+    });
+    throw new UiChangedError(
+      `The reference file was uploaded, but the prompt box shows no attached reference. Nothing was submitted and no credits were spent.${bundle ? ` Diagnostic bundle: ${bundle}` : ""}`,
+      "composer",
+      [],
+      bundle,
+    );
   }
 
   private async fillPrompt(page: Page, prompt: string): Promise<void> {
-    const editor = await firstVisible([this.promptLocator(page)]);
-    if (!editor) throw new FlowError("ui_changed", "Could not locate Flow's prompt editor.");
+    await this.ensureAgentPanel(page);
+    const editor = await need(page, "promptEditor", { note: "typing the prompt" });
     const tag = await editor.evaluate((element) => element.tagName.toLowerCase());
     if (tag === "textarea" || tag === "input") await editor.fill(prompt);
     else {
@@ -1012,113 +1185,89 @@ export class FlowAdapter {
       await page.keyboard.press("ControlOrMeta+A");
       await page.keyboard.insertText(prompt);
     }
+    await page.waitForTimeout(300);
+    const typed = tag === "textarea" || tag === "input" ? await editor.inputValue().catch(() => "") : await editor.innerText().catch(() => "");
+    if (!typed.replace(/\s+/g, " ").includes(prompt.replace(/\s+/g, " ").slice(0, 40))) {
+      throw new FlowError("ui_changed", "The prompt editor did not keep the typed prompt. Nothing was submitted and no credits were spent.");
+    }
   }
 
+  /** Per-project agent setting "Confirm before generating: Never" (the 2026-11 UI saves it on click). */
   private async ensureAgentAutoApprove(page: Page): Promise<void> {
-    await closeOverlays(page);
-    const openSettings = async (): Promise<Locator> => {
-      const alreadyOpen = await firstVisible([page.locator(AUTO_APPROVE_POLICY)]);
-      if (alreadyOpen) return alreadyOpen;
-      const settings = await firstVisible([
-        page.locator("button").filter({ has: page.locator(ICON, { hasText: /^tune$/ }) }).last(),
-      ]);
-      if (!settings) {
-        throw new FlowError("ui_changed", "Flow Agent settings could not be opened to disable repeated credit confirmations.");
-      }
-      await settings.click();
-      await page.waitForTimeout(300);
-      const radio = await firstVisible([page.locator(AUTO_APPROVE_POLICY)]);
-      if (!radio) {
-        throw new FlowError("ui_changed", "Flow Agent settings did not expose the language-independent AUTO_APPROVE option.");
-      }
-      return radio;
-    };
-    const closeSettings = async (): Promise<void> => {
-      // In the agent panel "close" hides the whole panel (and the prompt box); "arrow_back" returns to the chat.
-      const close = await firstVisible([
-        page.locator("button").filter({ has: page.locator(ICON, { hasText: /^arrow_back$/ }) }).last(),
-        page.locator("button").filter({ has: page.locator(ICON, { hasText: /^close$/ }) }).last(),
-      ]);
-      if (close) await close.click();
-      else await closeOverlays(page);
-      await page.waitForTimeout(200);
-    };
-
-    let autoApprove = await openSettings();
-    if (!(await isPolicyOn(autoApprove))) {
-      await autoApprove.click();
-      const save = await firstVisible([settingsSaveButton(page)]);
-      if (!save) {
-        throw new FlowError("ui_changed", "Flow Agent settings did not expose its Save control.");
-      }
-      await save.click();
-      await page.waitForTimeout(500);
-      if (await autoApprove.isVisible().catch(() => false)) await closeSettings();
-
-      autoApprove = await openSettings();
-      if (!(await isPolicyOn(autoApprove))) {
-        throw new FlowError("generation_failed", "Flow did not persist its AUTO_APPROVE credit-confirmation setting after Save.");
+    await this.openAgentSettings(page);
+    let never = await need(page, "confirmNever", { note: "disabling repeated credit confirmations" });
+    if (!(await isOn(never))) {
+      await never.click();
+      await page.waitForTimeout(800);
+      // Leave and come back to prove Flow persisted it.
+      await this.closeAgentSettings(page);
+      await this.openAgentSettings(page);
+      never = await need(page, "confirmNever", { note: "verifying the credit-confirmation setting" });
+      if (!(await isOn(never))) {
+        throw new FlowError("generation_failed", "Flow did not persist 'Confirm before generating: Never' after it was selected.");
       }
     }
-    await closeSettings();
+    await this.closeAgentSettings(page);
   }
 
   private async clickGenerate(page: Page, mediaType: MediaType, mediaBaseline: number, prompt: string): Promise<void> {
-    const agentUi = Boolean(await firstVisible([
-      page.locator("button").filter({ has: page.locator(ICON, { hasText: /^tune$/ }) }),
-    ]));
     const checkIcons = page.locator(ICON).filter({ hasText: /^check$/ });
     const approvalBaseline = await visibleCount(checkIcons);
-    const button = await firstVisible([
-      page.locator("button").filter({ has: page.locator(ICON, { hasText: /^arrow_forward$/ }) }).last(),
-      page.getByRole("button", { name: /^generate(?: image| video)?$/i }).last(),
-      page.getByRole("button", { name: /^(?:crear|generar)$/i }).last(),
-      page.getByText(/^generate(?: image| video)?$/i),
-    ]);
-    if (!button) throw new FlowError("ui_changed", "Could not find Flow's Generate control.");
+    const button = await need(page, "generateButton", { note: "submitting the prompt" });
+    const enabledBy = Date.now() + 10_000;
+    while (!(await button.isEnabled().catch(() => true)) && Date.now() < enabledBy) await page.waitForTimeout(250);
     if (!(await button.isEnabled().catch(() => true))) {
-      throw new FlowError("generation_failed", "Flow's Generate control is disabled after configuring the request.");
+      throw new FlowError("generation_failed", "Flow's Start generation control stayed disabled after the prompt was typed. Nothing was submitted.");
     }
     await button.click();
     await page.waitForTimeout(500);
-    if (agentUi) {
-      // Veo videos often take longer than two minutes before the first <video> element appears.
-      const deadline = Date.now() + (mediaType === "video" ? 300_000 : 120_000);
-      while (Date.now() < deadline) {
-        const checks = await visibleCount(checkIcons);
-        const preferredApproval = preferredPersistentApprovalIndex(approvalBaseline, checks);
-        if (preferredApproval !== null) {
-          const persistentCheck = await lastVisible(checkIcons);
-          if (!persistentCheck) continue;
-          const approve = persistentCheck.locator("xpath=ancestor::button[1]");
-          await approve.click();
+    // Veo videos often take longer than two minutes before the first media element appears.
+    const waitSeconds = mediaType === "video" ? 300 : 120;
+    const deadline = Date.now() + waitSeconds * 1_000;
+    let lastBody = "";
+    let stableAnswer = "";
+    let stableSince = Date.now();
+    while (Date.now() < deadline) {
+      const checks = await visibleCount(checkIcons);
+      const preferredApproval = preferredPersistentApprovalIndex(approvalBaseline, checks);
+      if (preferredApproval !== null) {
+        const persistentCheck = await lastVisible(checkIcons);
+        if (persistentCheck) {
+          await persistentCheck.locator("xpath=ancestor::button[1]").click();
           await page.waitForTimeout(500);
           return;
         }
-        if (await this.mediaLocator(page, mediaType).count() > mediaBaseline) return;
-        const body = await page.locator("body").innerText().catch(() => "");
-        const failure = failureAfterPrompt(body, prompt);
-        if (failure) throw new FlowError("generation_failed", `Flow reported that generation could not start: ${failure}`);
-        if (startedAfterPrompt(body, prompt)) return;
-        await page.waitForTimeout(1_000);
       }
-      throw new FlowError("ui_changed", `Flow Agent did not expose a credit confirmation or begin generation within ${mediaType === "video" ? 300 : 120} seconds.`);
-    }
-    const dialog = await firstVisible([page.locator('[role="dialog"]')]);
-    if (dialog) {
-      const confirm = await lastVisible(dialog.locator("button"));
-      if (confirm && await confirm.isEnabled().catch(() => false)) {
-        const icon = await confirm.locator(ICON).first().innerText().catch(() => "");
-        if (!/^close$/i.test(icon.trim())) await confirm.click();
+      if (await this.mediaLocator(page, mediaType).count() > mediaBaseline) return;
+      lastBody = await page.locator("body").innerText().catch(() => "");
+      const failure = failureAfterPrompt(lastBody, prompt);
+      if (failure) throw new FlowError("generation_failed", `Flow reported that generation could not start: ${failure}`);
+      if (startedAfterPrompt(lastBody, prompt)) return;
+      // The agent may answer with a question (e.g. an unsupported duration) and wait forever: once its reply
+      // has been stable for a while and is a question, report it instead of burning the whole timeout.
+      const answer = textAfterPrompt(lastBody, prompt).replace(/\s+/g, " ").trim();
+      if (answer !== stableAnswer) {
+        stableAnswer = answer;
+        stableSince = Date.now();
+      } else if (agentAskedQuestion(answer) && Date.now() - stableSince > 25_000) {
+        throw new FlowError(
+          "generation_failed",
+          `Flow Agent asked a question instead of generating, so nothing was generated: "${answer.slice(0, 400)}"`,
+          ["Adjust the request to what the agent says the model supports and call the generation tool again."],
+        );
       }
+      await page.waitForTimeout(1_000);
     }
+    const reply = textAfterPrompt(lastBody, prompt).replace(/\s+/g, " ").trim().slice(0, 300);
+    throw new FlowError(
+      "generation_failed",
+      `The prompt was sent, but Flow Agent neither confirmed nor started a generation within ${waitSeconds} seconds.${reply ? ` Agent's last text: "${reply}"` : ""}`,
+      ["Check the job with flow_job_status before retrying; do not resubmit blindly (credits may already have been spent)."],
+    );
   }
 
   private mediaLocator(page: Page, type: MediaType): Locator {
-    // 2026 agent chat shows finished videos as poster cards, not <video> elements.
-    if (type === "video") return page.locator("video, flow-a2ui-video-option img.video-thumbnail");
-    // 2026: generated media is served from flow-content.google.
-    return page.locator('img[src^="blob:"], img[src*="flow-content.google"], img[src*="googleusercontent"], img[src*="ggpht"]');
+    return page.locator(type === "video" ? VIDEO_MEDIA_CSS : IMAGE_MEDIA_CSS);
   }
 
   private async mediaSnapshots(page: Page, type: MediaType): Promise<MediaSnapshot[]> {
@@ -1392,9 +1541,22 @@ export class FlowAdapter {
     return resolved;
   }
 
+  /** A freshly opened project hydrates its chat after load: give the job's card time to render before giving up. */
+  private async waitForTrackedMedia(page: Page, job: FlowJob, timeoutMs = 25_000): Promise<MediaSnapshot[]> {
+    const deadline = Date.now() + timeoutMs;
+    for (;;) {
+      try {
+        return this.resolveTrackedMedia(await this.mediaSnapshots(page, job.mediaType), job);
+      } catch (error) {
+        if (!(error instanceof FlowError) || error.code !== "generated_asset_not_found" || Date.now() >= deadline) throw error;
+        await page.waitForTimeout(1_000);
+      }
+    }
+  }
+
   private async downloadTracked(page: Page, job: FlowJob): Promise<void> {
     await mkdir(job.outputDirectory, { recursive: true });
-    const tracked = this.resolveTrackedMedia(await this.mediaSnapshots(page, job.mediaType), job);
+    const tracked = await this.waitForTrackedMedia(page, job);
     const assetCount = tracked.length;
     const downloaded: string[] = [];
 
@@ -1403,8 +1565,12 @@ export class FlowAdapter {
       if (!targetSnapshot.sourceUrl) {
         throw new FlowError("download_failed", "The tracked Flow asset has no downloadable source URL.");
       }
-      if (job.mediaType === "video" && targetSnapshot.sourceUrl.includes("/image/")) {
-        // Poster card: the signed video URL is only issued by the editor's download menu.
+      const element = this.mediaLocator(page, job.mediaType).nth(targetSnapshot.index);
+      const isPosterCard = job.mediaType === "video"
+        && await element.evaluate((node) => !(node instanceof HTMLVideoElement)).catch(() => false);
+      if (isPosterCard) {
+        // Poster card (an <img>, whatever its URL looks like): the signed video URL is only issued by the
+        // editor's download menu.
         // ponytail: indices assume the gallery is unchanged after returning from the editor; re-snapshot if multi-output breaks.
         const stem = safeFileStem(job.fileName || job.prompt.slice(0, 60));
         const suffix = assetCount > 1 ? `-${offset + 1}` : "";
@@ -1466,15 +1632,18 @@ export class FlowAdapter {
   private async downloadViaEditor(page: Page, thumbnail: Locator, destination: string): Promise<void> {
     const projectUrl = page.url();
     await closeOverlays(page);
-    await thumbnail.locator("xpath=ancestor::*[contains(@class, 'video-container')][1]").click();
-    const button = page.locator("button").filter({ has: page.locator(ICON, { hasText: /^download$/ }) }).first();
-    await button.waitFor({ state: "visible", timeout: 30_000 });
-    const downloadWait = page.waitForEvent("download", { timeout: 120_000 });
+    await (await need(page, "videoCardOpen", { within: thumbnail, timeoutMs: 5_000, note: "opening the generated video card in the editor" })).click();
+    const button = await need(page, "editorDownloadButton", { timeoutMs: 30_000, note: "downloading the generated video" });
+    const downloadWait = page.waitForEvent("download", { timeout: 120_000 })
+      .then((download) => ({ download, error: undefined }), (error: unknown) => ({ download: undefined, error }));
     await button.click();
     // Menu: 270p GIF / 720p original size / 1080p and 4K upscaled.
-    await page.locator('.cdk-overlay-pane [role="menuitem"], .cdk-overlay-pane button').filter({ hasText: /original/i }).first().click({ timeout: 10_000 });
-    const download = await downloadWait;
-    await download.saveAs(destination);
+    await (await need(page, "downloadOriginalItem", { timeoutMs: 10_000, note: "choosing the original-size download" })).click({ timeout: 10_000 });
+    const result = await downloadWait;
+    if (!result.download) {
+      throw new FlowError("download_failed", `Flow did not start the download: ${result.error instanceof Error ? result.error.message.split("\n")[0] : String(result.error)}`);
+    }
+    await result.download.saveAs(destination);
     if (page.url() !== projectUrl) await page.goBack({ waitUntil: "domcontentloaded" }).catch(() => undefined);
   }
 

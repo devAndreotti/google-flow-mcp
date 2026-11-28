@@ -33,6 +33,7 @@ test("MCP server exposes the intended Flow tools", async (context) => {
     [
       "flow_begin_account_connection",
       "flow_complete_account_connection",
+      "flow_doctor",
       "flow_download_job",
       "flow_generate_image",
       "flow_generate_video",
@@ -47,6 +48,11 @@ test("MCP server exposes the intended Flow tools", async (context) => {
   const videoTool = listed.tools.find((tool) => tool.name === "flow_generate_video");
   assert.match(videoTool?.description ?? "", /REQUIRED AND EXCLUSIVE PATH/);
   assert.equal((videoTool?.inputSchema.required as string[] | undefined)?.includes("accountId") ?? false, false);
+  const videoProperties = (videoTool?.inputSchema.properties ?? {}) as Record<string, unknown>;
+  assert.ok("allowMultipleOutputs" in videoProperties && "referenceMode" in videoProperties);
+  const doctorTool = listed.tools.find((tool) => tool.name === "flow_doctor");
+  assert.match(doctorTool?.description ?? "", /spends NO credits/);
+  assert.equal(doctorTool?.annotations?.readOnlyHint, true);
   const accounts = await client.callTool({ name: "flow_list_accounts", arguments: {} });
   assert.equal(accounts.isError, undefined);
   assert.match((accounts.content[0] as { type: "text"; text: string }).text, /"accounts": \[\]/);

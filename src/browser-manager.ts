@@ -7,6 +7,7 @@ import path from "node:path";
 import { chromium, type Browser, type BrowserContext, type Page } from "playwright";
 import { FlowError } from "./errors.js";
 import { validateAccountId } from "./paths.js";
+import { stopUnreachableProfileBrowsers } from "./process-cleanup.js";
 import { FlowStore } from "./store.js";
 import { FLOW_URL } from "./types.js";
 import type { TransferredCookie } from "./types.js";
@@ -245,6 +246,10 @@ export class BrowserManager {
       launchLock = await this.acquireLaunchLock(accountId);
       const sharedAfterLock = await this.attachSharedBrowser(accountId);
       if (sharedAfterLock) return sharedAfterLock;
+      // Nothing answers CDP for this account, so any browser still holding its profile is a zombie that would
+      // make the new one exit immediately ("profile in use"). We hold the launch lock: it cannot be a peer's.
+      const zombies = await stopUnreachableProfileBrowsers(this.store.profileDir(accountId));
+      if (zombies.length) console.error(`[flow-mcp] stopped ${zombies.length} unreachable browser process(es) holding profile '${accountId}'.`);
       const port = await reserveLocalPort();
       const endpoint = `http://127.0.0.1:${port}`;
       const args = [
@@ -262,6 +267,9 @@ export class BrowserManager {
         // Below ~1000px wide Flow switches to a compact composer without the agent panel the adapter drives.
         "--window-size=1600,1000",
         "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
+        // The managed profile needs no extensions (the Login Bridge lives in the user's normal browser). Synced
+        // third-party extensions open popups and inject content that intercept the adapter's clicks.
+        ...(process.env.FLOW_MCP_ALLOW_EXTENSIONS === "1" ? [] : ["--disable-extensions", "--disable-component-extensions-with-background-pages"]),
         ...(process.env.FLOW_MCP_HEADLESS === "1" || account.headlessAfterLogin ? ["--headless=new"] : []),
         `--app=${FLOW_URL}`,
       ];
