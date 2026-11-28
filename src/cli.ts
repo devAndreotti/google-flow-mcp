@@ -10,6 +10,7 @@ function usage(): never {
   flow-mcp-cli account list
   flow-mcp-cli account connect <account-id> [label] [--cdp http://127.0.0.1:9222] [--wait 600]
   flow-mcp-cli account inspect <account-id>
+  flow-mcp-cli doctor [account-id] [--json]
   flow-mcp-cli browser detect
 
 Examples:
@@ -25,14 +26,14 @@ function optionValue(args: string[], name: string): string | undefined {
 }
 
 const [, , group, action, id, ...rest] = process.argv;
-if (!group || !action) usage();
+if (!group || (!action && group !== "doctor")) usage();
 
 if (group === "browser" && action === "detect") {
   const executable = findBrowserExecutable();
   console.log(executable ?? "No system Chromium/Chrome executable detected.");
   process.exit(executable ? 0 : 1);
 }
-if (group !== "account") usage();
+if (group !== "account" && group !== "doctor") usage();
 
 const store = new FlowStore();
 await store.initialize();
@@ -42,7 +43,20 @@ await cookieBridge.start();
 const flow = new FlowAdapter(store, browsers, cookieBridge);
 
 try {
-  if (action === "list") {
+  if (group === "doctor") {
+    // `doctor` takes the account as its first argument: flow-mcp-cli doctor [account-id] [--json]
+    const args = [action, id, ...rest].filter((value): value is string => Boolean(value));
+    const report = await flow.doctor(args.find((value) => !value.startsWith("--")));
+    if (args.includes("--json")) console.log(JSON.stringify(report, null, 2));
+    else {
+      console.log(report.table);
+      console.log(`\nFlow ${report.language} · account ${report.accountId} · MCP ${report.mcpVersion}${report.creditBalance !== undefined ? ` · ${report.creditBalance} credits` : ""}`);
+      if (report.videoModels) console.log(`video models: ${report.videoModels.join(", ")}`);
+      if (report.dialogsDismissed.length) console.log(`dialogs dismissed: ${report.dialogsDismissed.join(", ")}`);
+      for (const check of report.checks.filter((item) => item.diagnosticBundle)) console.log(`bundle for ${check.key}: ${check.diagnosticBundle}`);
+    }
+    process.exitCode = report.ok ? 0 : 1;
+  } else if (action === "list") {
     console.log(JSON.stringify(await store.listAccounts(), null, 2));
   } else if (action === "connect") {
     if (!id) usage();

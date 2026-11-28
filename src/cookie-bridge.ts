@@ -5,7 +5,7 @@ import type { TransferredBrowserSession, TransferredCookie } from "./types.js";
 
 const DEFAULT_PORTS = Array.from({ length: 10 }, (_, index) => 37_421 + index);
 const MAX_BODY_BYTES = 5 * 1024 * 1024;
-const SESSION_TTL_MS = 2 * 60 * 1000;
+const SESSION_TTL_MS = 30 * 60 * 1000;
 
 interface Waiter {
   resolve: (session: TransferredBrowserSession) => void;

@@ -1,7 +1,7 @@
 {
   "name": "google-flow-mcp",
-  "version": "0.2.3",
-  "description": "MCP server for Google Flow video and image generation with live capability discovery, multi-account Chromium login, upscaling, and validated local downloads—no generation API key.",
+  "version": "0.3.0",
+  "description": "MCP server for Google Flow video and image generation: live capability discovery, Chromium login bridge, self-diagnosing selector registry (flow_doctor), credit guards and validated local downloads. No generation API key.",
   "type": "module",
   "main": "dist/index.js",
   "types": "dist/index.d.ts",
@@ -15,6 +15,7 @@
     "extension",
     "scripts/install-extension.ps1",
     "scripts/setup-antigravity.mjs",
+    "docs",
     "README.md",
     "INSTALL.md",
     "AGENTS.md",
@@ -36,7 +37,8 @@
     "dev": "tsx src/index.ts",
     "account": "tsx src/cli.ts account",
     "install-extension": "powershell -NoProfile -ExecutionPolicy Bypass -File scripts/install-extension.ps1",
-    "setup:antigravity": "node scripts/setup-antigravity.mjs"
+    "setup:antigravity": "node scripts/setup-antigravity.mjs",
+    "doctor": "npm run build && node dist/cli.js doctor"
   },
   "keywords": [
     "mcp",
@@ -53,13 +55,16 @@
     "remotion"
   ],
   "author": "retrolyze52",
+  "contributors": [
+    "devAndreotti (https://github.com/devAndreotti)"
+  ],
   "repository": {
     "type": "git",
-    "url": "git+https://github.com/retrolyze52/google-flow-mcp.git"
+    "url": "git+https://github.com/devAndreotti/google-flow-mcp.git"
   },
-  "homepage": "https://github.com/retrolyze52/google-flow-mcp#readme",
+  "homepage": "https://github.com/devAndreotti/google-flow-mcp#readme",
   "bugs": {
-    "url": "https://github.com/retrolyze52/google-flow-mcp/issues"
+    "url": "https://github.com/devAndreotti/google-flow-mcp/issues"
   },
   "license": "MIT",
   "dependencies": {

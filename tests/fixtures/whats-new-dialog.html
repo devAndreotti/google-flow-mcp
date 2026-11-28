@@ -1,0 +1,23 @@
+<!doctype html>
+<!-- SYNTHETIC: rebuilt from a screenshot of the "A faster, easier-to-reach Flow Agent" release-notes dialog of 2026-11-19
+     (the live DOM was not captured). Structure follows Angular Material dialogs; used only to test the generic dismisser. -->
+<html lang="pt"><head><meta charset="utf-8"><title>Flow release notes dialog</title></head>
+<body>
+<flow-agent-panel><h2 class="header-title">Sessão sem título</h2><button aria-label="Configurações do agente"><mat-icon role="img" class="mat-icon google-symbols" aria-hidden="true">settings_2</mat-icon></button></flow-agent-panel>
+<div class="cdk-overlay-container">
+<div class="cdk-overlay-backdrop cdk-overlay-dark-backdrop cdk-overlay-backdrop-showing"></div>
+<div class="cdk-overlay-pane mat-mdc-dialog-panel">
+<mat-dialog-container role="dialog" aria-modal="true" class="mat-mdc-dialog-container">
+<h2>A faster, easier-to-reach Flow Agent</h2>
+<p>Over the past week we've rolled out a set of updates to make it faster, more reliable, and easier to reach from your workspace.</p>
+<button class="mdc-button carousel-next" id="next"><mat-icon role="img" class="mat-icon google-symbols" aria-hidden="true">arrow_forward</mat-icon></button>
+<a href="#">Ver todos os registros de alterações</a>
+<button class="mdc-button" id="start" disabled>Começar</button>
+</mat-dialog-container>
+</div></div>
+<script>
+  // Two slides: the arrow enables "Começar", which closes the dialog.
+  document.getElementById("next").addEventListener("click", () => { document.getElementById("start").disabled = false; document.getElementById("next").remove(); });
+  document.getElementById("start").addEventListener("click", () => document.querySelector(".cdk-overlay-container").remove());
+</script>
+</body></html>

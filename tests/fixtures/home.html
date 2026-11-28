@@ -1,0 +1,23 @@
+<!doctype html>
+<!-- Flow home page (projects grid). Reduced by hand from the pt-BR page seen on 2026-11-28: only the controls the MCP uses, no account data. -->
+<html lang="pt"><head><meta charset="utf-8"><title>Flow home</title></head>
+<body>
+<aisandbox-root><flow-app-shell>
+<header>
+<button class="mdc-icon-button mat-mdc-icon-button" aria-label="Ajuda do produto"><mat-icon role="img" class="mat-icon google-symbols" aria-hidden="true">help</mat-icon></button>
+<button class="mdc-icon-button mat-mdc-icon-button mat-mdc-menu-trigger" aria-label="Mais opções" aria-haspopup="menu"><mat-icon role="img" class="mat-icon google-symbols" aria-hidden="true">more_vert</mat-icon></button>
+<flow-header-user-icon><div role="button" tabindex="0" aria-label="Detalhes da conta" class="header-user-button has-tier"><span class="tier-chip">PRO</span></div></flow-header-user-icon>
+</header>
+<flow-projects-page>
+<flow-promotion-banner><div role="region" class="promotion-banner-container"><button class="mdc-button promotion-banner-primary-cta">Try it now!</button><button class="mdc-icon-button" aria-label="Dispensar banner"><mat-icon role="img" class="mat-icon google-symbols" aria-hidden="true">close</mat-icon></button></div></flow-promotion-banner>
+<flow-projects-grid>
+<button class="mat-mdc-menu-trigger project-sort-slim-button" aria-label="Ordenar projetos" aria-haspopup="menu">Última modificação <mat-icon role="img" class="mat-icon google-symbols" aria-hidden="true">arrow_drop_down</mat-icon></button>
+<flow-project-card><a class="project-thumbnail-container" aria-label="Abrir projeto" href="/project/00000000-0000-4000-8000-000000000001"><img alt="" src="REDACTED" width="320" height="180"></a>
+<button class="mdc-icon-button" aria-label="Editar título do projeto"><mat-icon role="img" class="mat-icon google-symbols" aria-hidden="true">edit</mat-icon></button>
+<button class="mdc-icon-button" aria-label="Excluir projeto"><mat-icon role="img" class="mat-icon google-symbols" aria-hidden="true">delete</mat-icon></button></flow-project-card>
+<flow-project-card><a class="project-thumbnail-container" aria-label="Abrir projeto" href="/project/00000000-0000-4000-8000-000000000002"><img alt="" src="REDACTED" width="320" height="180"></a></flow-project-card>
+</flow-projects-grid>
+<button class="mdc-fab mat-mdc-fab-base mat-mdc-fab mat-mdc-button-base new-project-button"><mat-icon role="img" class="mat-icon google-symbols" aria-hidden="true">add</mat-icon><span class="mdc-button__label">Novo projeto</span></button>
+</flow-projects-page>
+</flow-app-shell></aisandbox-root>
+</body></html>

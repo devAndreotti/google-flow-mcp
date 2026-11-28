@@ -2,6 +2,39 @@
 
 All notable changes to Google Flow MCP are documented here.
 
+## [0.3.0] - 2026-11-28
+
+Fork [devAndreotti/google-flow-mcp](https://github.com/devAndreotti/google-flow-mcp). Reúne as correções de outubro de 2026 ([docs/CORRECOES-2026-10.md](docs/CORRECOES-2026-10.md)) e o conserto para a interface do Flow de 19/11/2026.
+
+### Fixed
+
+- `flow_generate_video`/`flow_generate_image` failed with `ui_changed: Flow Agent settings could not be opened`: the agent panel's button is now `settings_2` and a new top-bar gear uses the same icon. The button is resolved inside the agent panel, by label first
+- "Confirm before generating: Never" is now a button toggle that saves on click (there is no Save button anymore); the setting is verified by leaving and reopening the settings
+- Models, aspect ratios and output counts moved to the "Video defaults" / "Image defaults" sub-views; `flow_inspect_account` reads them again and no longer returns empty lists when a selector breaks (it fails with `ui_changed`)
+- Release-notes / onboarding dialogs covering the workspace are dismissed generically
+- The collapsed agent panel (compact prompt box with the spark switch) is expanded automatically
+- Opening a project no longer races the home page and creates a new project when the cards are slow to render
+- The server exits when the MCP client closes stdin; orphaned copies and unreachable browsers holding a profile are stopped at startup
+- The managed browser no longer loads third-party extensions synced into its profile (`--disable-extensions`)
+
+### Added
+
+- `src/selectors.ts`: one registry for every UI element, each with an ordered list of strategies and a scope
+- `ui_changed` errors name the missing element, list every strategy tried and write a diagnostic bundle (screenshot, sanitized HTML, interactive-element list, report)
+- `flow_doctor` tool, `flow-mcp-cli doctor` and `npm run doctor`: checks every registry entry against the live Flow without spending credits
+- `dryRun` on the generation tools: configure, attach and type everything, screenshot, stop before sending
+- Explicit model selection with a clear error listing the available models; the job reports `effectiveModel`, `effectiveAspectRatio`, `effectiveOutputs`
+- Credit guards: outputs above 1 need `allowMultipleOutputs`, the output count is always pinned and verified, the reference must be visibly attached before sending, and `creditsBefore` / `creditsAfter` / `creditsSpent` are recorded when Flow shows the balance
+- `referenceMode` (`first_frame` / `ingredient` / `auto`) for video references
+- `durationSeconds` is passed to the agent as a prompt instruction (the agent UI has no duration control); lengths the model is known to refuse (Veo 3.1 with a reference image only takes 8 s) fail before anything is sent
+- When the agent answers with a question instead of generating, the job fails within seconds with the agent's text instead of waiting out the timeout
+- Tests with HTML captured from the current screens (`tests/fixtures`) for the registry, the fallbacks, the diagnostic bundle and the dialog dismisser
+
+### Changed
+
+- The first-upload usage-rights notice is no longer accepted automatically; set `FLOW_MCP_ACCEPT_UPLOAD_NOTICE=1` to restore that
+- The legacy (pre-agent) settings path was removed
+
 ## [0.2.3] - 2026-07-19
 
 ### Fixed

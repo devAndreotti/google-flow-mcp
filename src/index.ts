@@ -6,11 +6,13 @@ import { z } from "zod";
 import { FLOW_ACCOUNT_GUIDANCE, FLOW_AGENT_INSTRUCTIONS, FLOW_TOOL_GUARD } from "./agent-contract.js";
 import { BrowserManager } from "./browser-manager.js";
 import { CookieBridge } from "./cookie-bridge.js";
-import { errorText, FlowError } from "./errors.js";
+import { errorText } from "./errors.js";
 import { FlowAdapter } from "./flow-adapter.js";
 import { assertExistingFiles, requireAbsoluteDirectory } from "./paths.js";
+import { cleanupOrphanedServers, type CleanupReport } from "./process-cleanup.js";
 import { FlowStore } from "./store.js";
 import type { FlowJob, GenerationRequest, UiCapabilities } from "./types.js";
+import { VERSION } from "./version.js";
 
 const store = new FlowStore();
 await store.initialize();
@@ -19,10 +21,16 @@ const cookieBridge = new CookieBridge();
 await cookieBridge.start();
 const flow = new FlowAdapter(store, browsers, cookieBridge);
 const extensionDirectory = fileURLToPath(new URL("../extension/", import.meta.url));
+// Stale copies of this server (left by clients that reconnected or crashed) hold bridge ports: stop the orphans.
+let cleanup: CleanupReport = { otherInstances: [], orphansStopped: [] };
+const cleanupDone = cleanupOrphanedServers(fileURLToPath(import.meta.url)).then((report) => {
+  cleanup = report;
+  if (report.orphansStopped.length) console.error(`[flow-mcp] stopped ${report.orphansStopped.length} orphaned server process(es): ${report.orphansStopped.join(", ")}`);
+}).catch(() => undefined);
 
 const server = new McpServer({
   name: "flow-mcp",
-  version: "0.2.3",
+  version: VERSION,
   description: "Automates Google Flow through user-owned, persistent Chromium sessions and saves generated media locally.",
 }, {
   instructions: FLOW_AGENT_INSTRUCTIONS,
@@ -63,6 +71,14 @@ const timeoutSeconds = z
   .max(900)
   .default(600)
   .describe("Maximum seconds to wait for this generation or upscale. A timeout leaves a persistent job that can be polled.");
+const allowMultipleOutputs = z
+  .boolean()
+  .default(false)
+  .describe("Credit guard. Must be true to request outputs > 1; set it only when the user explicitly asked for more than one result.");
+const dryRun = z
+  .boolean()
+  .default(false)
+  .describe("Rehearsal that spends NO credits: selects the model/ratio/outputs, attaches the references and types the prompt, takes a screenshot (diagnosticScreenshot) and stops before Start generation. The job ends with status dry_run.");
 const confirmCreditSpend = z
   .literal(true)
   .describe("Must be true. Confirms the user explicitly authorized this operation to consume Google Flow/AI credits.");
@@ -89,6 +105,8 @@ server.registerTool(
           "Attach local image/video references, ingredients, or frames",
           "Use Flow's available video upscale options such as 1080p or highest_available",
           "Persist Flow's Never-ask generation setting inside each isolated managed Chromium profile",
+          "Report the model, aspect ratio, output count and credit balance actually used by each job",
+          "Self-diagnose with flow_doctor (no credits) when Flow changes its screen",
           "Track each job's exact generated assets so gallery reordering cannot substitute an older file",
           "Download media plus reproducibility manifests, hashes, and optional FFprobe metadata",
           "Keep multiple Google Flow accounts in isolated local sessions",
@@ -257,6 +275,26 @@ server.registerTool(
 );
 
 server.registerTool(
+  "flow_doctor",
+  {
+    title: "Diagnose Google Flow MCP Selectors",
+    description: "Self-diagnosis that spends NO credits. Opens Flow with the connected account and checks every UI element the MCP depends on (agent settings, prompt box, send, upload, model/ratio/output options, video card, download), returning a pass/fallback/fail/skip table plus the credit balance. Call it when any flow_* tool reports ui_changed, or when the user asks whether the Flow MCP still works. A failed row names the selector to fix and the diagnostic bundle written for it.",
+    inputSchema: { accountId: connectedAccountId },
+    annotations: { readOnlyHint: true, destructiveHint: false, idempotentHint: true, openWorldHint: true },
+  },
+  async ({ accountId: id }) => {
+    try {
+      await cleanupDone;
+      const report = await flow.doctor(id, cleanup.otherInstances);
+      const { table, ...rest } = report;
+      return ok(`${table}\n\n${JSON.stringify({ ...rest, orphanedServersStoppedAtStartup: cleanup.orphansStopped, loginBridge: cookieBridge.status() }, null, 2)}`);
+    } catch (error) {
+      return failed(error);
+    }
+  },
+);
+
+server.registerTool(
   "flow_generate_video",
   {
     title: "Generate and Download a Google Flow Video",
@@ -265,16 +303,19 @@ server.registerTool(
       accountId: connectedAccountId,
       prompt: z.string().min(3).max(20_000).describe("Video prompt in any language, describing subject, action, setting, camera, lighting, style, and audio as desired."),
       flowProject: z.string().max(200).optional().describe("Existing Flow project name to open. If omitted, the current project is reused or a new project is created."),
-      model: z.string().default("ui-default").describe("Normalized video model ID returned by flow_inspect_account, e.g. omni-flash, veo-3-1-lite, veo-3-1-fast, or veo-3-1-quality. Exact visible labels are also accepted. Use ui-default to keep the selected model."),
+      model: z.string().default("ui-default").describe("Normalized video model ID returned by flow_inspect_account, e.g. veo-3-1-fast, veo-3-1-lite, veo-3-1-quality or omni-1-2-flash. Exact visible labels are also accepted. An ID the account does not offer fails with the list of available ones. ui-default keeps the project's current default, which may be an Omni model: name the model explicitly when the user wants Veo. The model actually used is returned as effectiveModel."),
       aspectRatio: z.string().regex(/^(?:ui-default|\d+:\d+)$/).default("ui-default").describe("Exact video aspect ratio returned by flow_inspect_account, or ui-default."),
-      durationSeconds: z.number().int().min(1).max(120).optional().describe("Requested clip length only when flow_inspect_account reports that exact value in visibleDurations. Omit when the current Flow Agent UI exposes no duration control."),
-      outputs: z.number().int().min(1).max(4).default(1).describe("Number of generated video outputs requested from Flow. Credits are typically charged per generation."),
+      durationSeconds: z.number().int().min(1).max(120).optional().describe("Requested clip length in seconds. Flow's agent UI has no duration control, so the value is passed to the agent as a prompt instruction; see durationHintsByModel from flow_inspect_account (Veo: 4, 6 or 8 for text-to-video, only 8 with a reference image; Omni: 4-10). A length the model is known to refuse fails before anything is sent. Omit to use the model default."),
+      outputs: z.number().int().min(1).max(4).default(1).describe("Number of generated video outputs requested from Flow. Credits are charged per output; values above 1 also require allowMultipleOutputs=true."),
+      allowMultipleOutputs,
       referenceFiles,
+      referenceMode: z.enum(["auto", "first_frame", "ingredient"]).default("auto").describe("How the agent should use referenceFiles: first_frame = image-to-video starting on that image; ingredient = character/style reference; auto = let Flow decide."),
       upscale: upscale.default("none"),
       outputDirectory,
       fileName: z.string().max(120).optional().describe("Optional safe file stem. The job ID and downloaded extension are added automatically."),
       download: z.boolean().default(true).describe("When true, download ready outputs immediately. When false, leave them in Flow and return the job."),
       timeoutSeconds,
+      dryRun,
       confirmCreditSpend,
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
@@ -285,8 +326,11 @@ server.registerTool(
       const request: GenerationRequest = {
         accountId: account.id,
         mediaType: "video",
+        dryRun: input.dryRun,
         prompt: input.prompt,
         outputs: input.outputs,
+        allowMultipleOutputs: input.allowMultipleOutputs,
+        referenceMode: input.referenceMode,
         referenceFiles: assertExistingFiles(input.referenceFiles),
         upscale: input.upscale,
         outputDirectory: requireAbsoluteDirectory(input.outputDirectory),
@@ -316,12 +360,14 @@ server.registerTool(
       flowProject: z.string().max(200).optional().describe("Existing Flow project name to open. If omitted, the current project is reused or a new project is created."),
       model: z.string().default("ui-default").describe("Normalized image model ID returned by flow_inspect_account, e.g. nano-banana-pro, nano-banana-2, or nano-banana-2-lite. Exact visible labels are also accepted. Use ui-default to keep the selected model."),
       aspectRatio: z.string().regex(/^(?:ui-default|\d+:\d+)$/).default("ui-default").describe("Exact image aspect ratio returned by flow_inspect_account, or ui-default."),
-      outputs: z.number().int().min(1).max(4).default(1).describe("Number of image outputs requested."),
+      outputs: z.number().int().min(1).max(4).default(1).describe("Number of image outputs requested. Values above 1 also require allowMultipleOutputs=true."),
+      allowMultipleOutputs,
       referenceFiles,
       outputDirectory,
       fileName: z.string().max(120).optional().describe("Optional safe file stem. The job ID and downloaded extension are added automatically."),
       download: z.boolean().default(true).describe("Download ready outputs when true; otherwise return the Flow job without downloading."),
       timeoutSeconds,
+      dryRun,
       confirmCreditSpend,
     },
     annotations: { readOnlyHint: false, destructiveHint: true, idempotentHint: false, openWorldHint: true },
@@ -332,8 +378,10 @@ server.registerTool(
       const request: GenerationRequest = {
         accountId: account.id,
         mediaType: "image",
+        dryRun: input.dryRun,
         prompt: input.prompt,
         outputs: input.outputs,
+        allowMultipleOutputs: input.allowMultipleOutputs,
         referenceFiles: assertExistingFiles(input.referenceFiles),
         upscale: "none",
         outputDirectory: requireAbsoluteDirectory(input.outputDirectory),
@@ -410,14 +458,24 @@ server.registerTool(
   },
 );
 
+let shuttingDown = false;
 const shutdown = async (): Promise<void> => {
-  await browsers.closeAll();
-  await cookieBridge.close();
+  if (shuttingDown) return;
+  shuttingDown = true;
+  // Never hang on the way out: an unresponsive browser must not keep this process (and its bridge port) alive.
+  setTimeout(() => process.exit(0), 5_000).unref();
+  await browsers.closeAll().catch(() => undefined);
+  await cookieBridge.close().catch(() => undefined);
   process.exit(0);
 };
 process.once("SIGINT", () => void shutdown());
 process.once("SIGTERM", () => void shutdown());
+// The MCP client closing our stdin (session ended, /mcp reconnect) is the normal way this server dies;
+// without this the login bridge keeps the event loop alive and the process lingers forever.
+process.stdin.once("end", () => void shutdown());
+process.stdin.once("close", () => void shutdown());
 
 const transport = new StdioServerTransport();
+transport.onclose = () => void shutdown();
 await server.connect(transport);
 console.error(`[flow-mcp] ready; data directory: ${store.dataDir}`);
