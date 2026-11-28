@@ -77,10 +77,12 @@ async function reserveLocalPort(): Promise<number> {
   });
 }
 
-async function waitForCdp(endpoint: string, process: ChildProcess, timeoutMs = 20_000): Promise<void> {
+// On Windows the spawned chrome.exe can relaunch itself and exit with code 0 while the relaunched
+// browser keeps the same --remote-debugging-port, so exit code 0 means "keep polling", not failure.
+export async function waitForCdp(endpoint: string, process: ChildProcess, timeoutMs = 20_000): Promise<void> {
   const deadline = Date.now() + timeoutMs;
   while (Date.now() < deadline) {
-    if (process.exitCode !== null) {
+    if (process.exitCode !== null && process.exitCode !== 0) {
       throw new Error(`Chromium exited before CDP was ready (exit code ${process.exitCode}).`);
     }
     try {
@@ -91,10 +93,34 @@ async function waitForCdp(endpoint: string, process: ChildProcess, timeoutMs = 2
     }
     await new Promise((resolve) => setTimeout(resolve, 250));
   }
+  if (process.exitCode === 0) {
+    throw new Error(
+      `Chromium exited with code 0 and nothing answered CDP at ${endpoint}: another browser window is probably holding this account's profile. Close it and retry.`,
+    );
+  }
   throw new Error(`Chromium did not expose CDP at ${endpoint} within ${timeoutMs / 1_000} seconds.`);
 }
 
+// An MCP process that dies without disconnecting (e.g. an /mcp reconnect) can leave the shared tab blocked
+// on the debugger: evaluate never returns. Replace such a tab with a fresh one at the same Flow URL.
+export async function responsivePage(context: BrowserContext, page: Page, timeoutMs = 5_000): Promise<Page> {
+  const alive = await Promise.race([
+    page.evaluate(() => true).catch(() => false),
+    new Promise<boolean>((resolve) => setTimeout(() => resolve(false), timeoutMs)),
+  ]);
+  if (alive) return page;
+  const url = page.url();
+  const fresh = await context.newPage();
+  const target = /^https:\/\/(?:flow\.google\.com|labs\.google)\//.test(url) ? url : FLOW_URL;
+  await fresh.goto(target, { waitUntil: "domcontentloaded" }).catch(() => undefined);
+  await page.close({ runBeforeUnload: false }).catch(() => undefined);
+  return fresh;
+}
+
 async function closeManagedBrowser(browser: Browser, process: ChildProcess): Promise<void> {
+  // browser.close() only disconnects a connectOverCDP browser, and `process` may be a launcher that already
+  // exited (Chrome relaunch): ask Chrome itself to quit so it does not keep the profile locked.
+  await browser.newBrowserCDPSession().then((session) => session.send("Browser.close")).catch(() => undefined);
   await browser.close().catch(() => undefined);
   if (process.exitCode === null && !process.killed) process.kill();
 }
@@ -154,9 +180,10 @@ export class BrowserManager {
       const browser = await chromium.connectOverCDP(session.endpoint);
       const context = browser.contexts()[0];
       if (!context) return null;
-      const page = context.pages().find((candidate) => candidate.url().startsWith("https://labs.google/"))
+      const found = context.pages().find((candidate) => candidate.url().startsWith("https://labs.google/") || candidate.url().startsWith("https://flow.google.com/"))
         ?? context.pages()[0]
         ?? (await context.newPage());
+      const page = await responsivePage(context, found);
       this.preparePage(page);
       this.browsers.set(accountId, { context, page, close: async () => undefined });
       return page;
@@ -200,7 +227,7 @@ export class BrowserManager {
         const browser = await chromium.connectOverCDP(account.cdpUrl);
         const context = browser.contexts()[0];
         if (!context) throw new FlowError("browser_error", `No browser context was exposed at ${account.cdpUrl}.`);
-        const page = context.pages().find((candidate) => candidate.url().startsWith("https://labs.google/"))
+        const page = context.pages().find((candidate) => candidate.url().startsWith("https://labs.google/") || candidate.url().startsWith("https://flow.google.com/"))
           ?? (await context.newPage());
         this.preparePage(page);
         this.browsers.set(accountId, { context, page, close: async () => undefined });
@@ -222,10 +249,19 @@ export class BrowserManager {
       const endpoint = `http://127.0.0.1:${port}`;
       const args = [
         `--remote-debugging-port=${port}`,
+        "--remote-allow-origins=*",
         `--user-data-dir=${this.store.profileDir(accountId)}`,
         "--profile-directory=Default",
         "--no-first-run",
         "--no-default-browser-check",
+        // The Flow window usually sits behind other windows; without these Chrome throttles or freezes the
+        // page and CDP calls (evaluate, screenshot) hang until the window is focused again.
+        "--disable-background-timer-throttling",
+        "--disable-backgrounding-occluded-windows",
+        "--disable-renderer-backgrounding",
+        // Below ~1000px wide Flow switches to a compact composer without the agent panel the adapter drives.
+        "--window-size=1600,1000",
+        "--disable-features=CalculateNativeWinOcclusion,IntensiveWakeUpThrottling",
         ...(process.env.FLOW_MCP_HEADLESS === "1" || account.headlessAfterLogin ? ["--headless=new"] : []),
         `--app=${FLOW_URL}`,
       ];
@@ -246,7 +282,7 @@ export class BrowserManager {
         await closeManagedBrowser(browser, processHandle);
         throw new FlowError("browser_error", "Managed Chromium started without a usable browser context.");
       }
-      const page = context.pages().find((candidate) => candidate.url().startsWith("https://labs.google/"))
+      const page = context.pages().find((candidate) => candidate.url().startsWith("https://labs.google/") || candidate.url().startsWith("https://flow.google.com/"))
         ?? context.pages()[0]
         ?? (await context.newPage());
       this.preparePage(page);
@@ -351,6 +387,8 @@ export class BrowserManager {
   }
 
   private preparePage(page: Page): void {
+    // Same reason as --window-size: keep Flow's desktop layout even on an attached or headless browser.
+    void page.setViewportSize({ width: 1600, height: 1000 }).catch(() => undefined);
     page.setDefaultTimeout(10_000);
     page.setDefaultNavigationTimeout(45_000);
   }

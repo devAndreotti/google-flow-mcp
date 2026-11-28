@@ -38,6 +38,10 @@ async function googleCookies() {
   const groups = await Promise.all([
     chrome.cookies.getAll({ domain: "google.com" }),
     chrome.cookies.getAll({ domain: "labs.google" }),
+    chrome.cookies.getAll({ domain: "flow.google.com" }),
+    chrome.cookies.getAll({ url: "https://accounts.google.com" }),
+    chrome.cookies.getAll({ url: "https://flow.google.com" }),
+    chrome.cookies.getAll({ url: "https://myaccount.google.com" }),
   ]);
   const unique = new Map();
   for (const cookie of groups.flat()) {
